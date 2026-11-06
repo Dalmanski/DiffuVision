@@ -8,9 +8,7 @@ import customtkinter as ctk
 from PIL import Image,ImageEnhance,ImageTk
 import numpy as np
 import torch
-from huggingface_hub import hf_hub_download
 from controlnet_aux.open_pose import OpenposeDetector
-from controlnet_aux.open_pose.body import Body
 JOINT_NAMES = ["Nose","Neck","RShoulder","RElbow","RWrist","LShoulder","LElbow","LWrist","RHip","RKnee","RAnkle","LHip","LKnee","LAnkle","REye","LEye","REar","LEar"]
 BONES = [("Nose","Neck"),("Neck","RShoulder"),("RShoulder","RElbow"),("RElbow","RWrist"),("Neck","LShoulder"),("LShoulder","LElbow"),("LElbow","LWrist"),("Neck","RHip"),("RHip","RKnee"),("RKnee","RAnkle"),("Neck","LHip"),("LHip","LKnee"),("LKnee","LAnkle"),("RHip","LHip"),("REye","LEye"),("REye","REar"),("LEye","LEar")]
 PARENT_MAP = {"Nose":"Neck","Neck":None,"RShoulder":"Neck","RElbow":"RShoulder","RWrist":"RElbow","LShoulder":"Neck","LElbow":"LShoulder","LWrist":"LElbow","RHip":"Neck","RKnee":"RHip","RAnkle":"RKnee","LHip":"Neck","LKnee":"LHip","LAnkle":"LKnee","REye":"Nose","LEye":"Nose","REar":"REye","LEar":"LEye"}
@@ -18,9 +16,16 @@ DEFAULT_POSE = {"Nose":(0.50,0.12),"Neck":(0.50,0.24),"RShoulder":(0.40,0.27),"R
 OPENPOSE_COLORS = {"Nose":"red","Neck":"orange","RShoulder":"yellow","RElbow":"green","RWrist":"cyan","LShoulder":"yellow","LElbow":"green","LWrist":"cyan","RHip":"orange","RKnee":"lime","RAnkle":"blue","LHip":"orange","LKnee":"lime","LAnkle":"blue","REye":"pink","LEye":"pink","REar":"purple","LEar":"purple"}
 ANGLE_GROUPS = [("RShoulder","Neck","RHip"),("LShoulder","Neck","LHip"),("Neck","RHip","RKnee"),("Neck","LHip","LKnee"),("RHip","RKnee","RAnkle"),("LHip","LKnee","LAnkle")]
 MIRROR_PAIRS = [("RShoulder","LShoulder"),("RElbow","LElbow"),("RWrist","LWrist"),("RHip","LHip")]
+HAND_SIDES = {"L":"LWrist","R":"RWrist"}
+HAND_NAMES = [f"{side}Hand{index}" for side in HAND_SIDES for index in range(1,21)]
+HAND_PARENTS = {f"{side}Hand{index}":(wrist if index%4 == 1 else f"{side}Hand{index-1}") for side,wrist in HAND_SIDES.items() for index in range(1,21)}
+ALL_PARENTS = {**PARENT_MAP,**HAND_PARENTS}
+ALL_NAMES = JOINT_NAMES+HAND_NAMES
+HAND_TEMPLATE = [(0.15,-0.20),(0.30,-0.32),(0.42,-0.40),(0.52,-0.46),(0.45,-0.15),(0.65,-0.17),(0.78,-0.18),(0.90,-0.19),(0.47,-0.03),(0.70,-0.03),(0.85,-0.03),(0.98,-0.03),(0.45,0.08),(0.66,0.10),(0.79,0.11),(0.90,0.12),(0.40,0.18),(0.56,0.22),(0.66,0.24),(0.75,0.26)]
+HAND_LENGTH_RATIO = 0.75
+FINGER_COLORS = ["#ff4040","#ffb000","#40ff40","#40c0ff","#c060ff"]
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 OPENPOSE_REPO = "lllyasviel/ControlNet"
-OPENPOSE_BODY_FILE = "annotator/ckpts/body_pose_model.pth"
 IMAGE_DARKNESS = 0.42
 MIN_FIT_MARGIN = 12
 MIN_VALID_KEYPOINTS = 8
@@ -56,13 +61,19 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
         self.configure(fg_color="#161616")
         self.show_grid,self.show_labels,self.show_angles,self.extendable,self.move_skeleton = (tk.BooleanVar(value=v) for v in (True,True,False,False,False))
         self.point_visibility = {name:tk.BooleanVar(value=True) for name in JOINT_NAMES}
+        self.hand_visibility = {side:tk.BooleanVar(value=False) for side in HAND_SIDES}
+        for name in HAND_NAMES:
+            self.point_visibility[name] = self.hand_visibility[name[0]]
         self.joints = {name:Joint(name,x,y) for name,(x,y) in DEFAULT_POSE.items()}
-        self.original_pose = dict(DEFAULT_POSE)
+        self.joints.update({name:Joint(name,0.5,0.5) for name in HAND_NAMES})
+        self.image_width,self.image_height = 1,1
+        for side in HAND_SIDES:
+            self.place_hand_template(side)
+        self.original_pose = self._positions(ALL_NAMES)
         self.inferred_joints = set()
         self.selected_joint = self.drag_mode = self.image = self.dark_image = self.detector = self.detector_body = self._tk_image = None
         self.dragging = self.panning = False
         self.drag_start_x = self.drag_start_y = self.last_mouse_x = self.last_mouse_y = self.pan_x = self.pan_y = self.pan_last_x = self.pan_last_y = 0.0
-        self.image_width = self.image_height = 0
         self.fit_zoom = self.zoom = 1.0
         self.image_offset_x = self.image_offset_y = 0.0
         self.drag_reference_positions,self.move_reference_positions = {},{}
@@ -113,18 +124,23 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
         visibility = section(4,2)
         for index,name in enumerate(JOINT_NAMES):
             ctk.CTkCheckBox(visibility,text=name,variable=self.point_visibility[name],command=self.redraw).grid(row=index//2,column=index%2,sticky="w",padx=4,pady=2)
-        heading(5,"Actions")
-        actions = section(6)
+        heading(5,"Fingers")
+        fingers = section(6,2)
+        for column,(side,text) in enumerate((("R","Right Hand"),("L","Left Hand"))):
+            ctk.CTkCheckBox(fingers,text=text,variable=self.hand_visibility[side],command=self.redraw).grid(row=0,column=column,sticky="w",padx=4,pady=2)
+        ctk.CTkButton(fingers,text="Reset Fingers",command=self.reset_fingers).grid(row=1,column=0,columnspan=2,sticky="ew",padx=4,pady=3)
+        heading(7,"Actions")
+        actions = section(8)
         for row,(text,command) in enumerate((("Upload Image",self.upload_image),("Load Skeleton JSON",self.load_skeleton_json),("Save Skeleton JSON",self.save_skeleton_json),("Reset Skeleton",self.reset_skeleton))):
             ctk.CTkButton(actions,text=text,command=command).grid(row=row,column=0,sticky="ew",padx=4,pady=3)
-        heading(7,"Rotate")
-        rotate = section(8,2)
+        heading(9,"Rotate")
+        rotate = section(10,2)
         for column,(text,degrees) in enumerate((("Rotate Left",-90),("Rotate Right",90))):
             ctk.CTkButton(rotate,text=text,command=lambda d=degrees:self.rotate_skeleton(d)).grid(row=0,column=column,sticky="ew",padx=4,pady=3)
-        heading(9,"Apply")
-        ctk.CTkButton(sidebar,text="Apply Skeleton",command=self.apply_skeleton).grid(row=10,column=0,sticky="ew",padx=12,pady=4)
-        heading(11,"Controls")
-        ctk.CTkLabel(sidebar,text="Move Skeleton ON: drag anywhere on the image to move every point together. Move Skeleton OFF: left-click a point to rotate its rigid subtree, or use Extendible Lines for free point movement. Middle mouse pans. Mouse wheel zooms.",justify="left",anchor="w",wraplength=260).grid(row=12,column=0,sticky="ew",padx=12,pady=(2,16))
+        heading(11,"Apply")
+        ctk.CTkButton(sidebar,text="Apply Skeleton",command=self.apply_skeleton).grid(row=12,column=0,sticky="ew",padx=12,pady=4)
+        heading(13,"Controls")
+        ctk.CTkLabel(sidebar,text="Move Skeleton ON: drag anywhere on the image to move every point together. Move Skeleton OFF: left-click a point to rotate its rigid subtree, or use Extendible Lines for free point movement. Drag a finger point to bend that finger. Middle mouse pans. Mouse wheel zooms.",justify="left",anchor="w",wraplength=260).grid(row=14,column=0,sticky="ew",padx=12,pady=(2,16))
 
     def initialize_window(self):
         self.center_window()
@@ -192,19 +208,42 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
     def find_joint_at(self,x,y):
         radius = max(10,min(24,14*self.zoom/self.fit_zoom if self.fit_zoom > 0 else 14))
         hits = []
-        for index,name in enumerate(JOINT_NAMES):
+        for index,name in enumerate(ALL_NAMES):
             if self.point_visibility[name].get():
                 sx,sy = self.normalize_to_screen(self.joints[name])
                 distance = math.hypot(sx-x,sy-y)
-                if distance <= radius:
+                if distance <= (radius*0.6 if name in HAND_PARENTS else radius):
                     hits.append((distance,index,name))
         return min(hits)[2] if hits else None
+
+    def place_hand_template(self,side):
+        wrist,elbow = self.joints[HAND_SIDES[side]],self.joints[f"{side}Elbow"]
+        wx,wy = wrist.x*self.image_width,wrist.y*self.image_height
+        dx,dy = wx-elbow.x*self.image_width,wy-elbow.y*self.image_height
+        length = math.hypot(dx,dy)
+        if length <= 1e-6:
+            dx,dy,length = 0.0,1.0,1.0
+        ux,uy = dx/length,dy/length
+        vx,vy = -uy,ux
+        neck = self.joints["Neck"]
+        if (-vx)*(neck.x*self.image_width-wx)+(-vy)*(neck.y*self.image_height-wy) < 0:
+            vx,vy = -vx,-vy
+        size = max(length,1e-3*max(self.image_width,self.image_height))*HAND_LENGTH_RATIO
+        for index,(tx,ty) in enumerate(HAND_TEMPLATE,1):
+            joint = self.joints[f"{side}Hand{index}"]
+            joint.x = (wx+(tx*ux+ty*vx)*size)/self.image_width
+            joint.y = (wy+(tx*uy+ty*vy)*size)/self.image_height
+
+    def reset_fingers(self):
+        for side in HAND_SIDES:
+            self.place_hand_template(side)
+        self.redraw()
 
     def get_descendants(self,joint_name):
         descendants,pending = [],[joint_name]
         while pending:
             current = pending.pop(0)
-            children = [name for name,parent in PARENT_MAP.items() if parent == current]
+            children = [name for name,parent in ALL_PARENTS.items() if parent == current]
             descendants += children
             pending += children
         return descendants
@@ -220,7 +259,7 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
             self.joints[name].y = (center_py+dx*sin_a+dy*cos_a)/self.image_height
 
     def rotate_subtree(self,joint_name,new_x,new_y):
-        parent_name = PARENT_MAP.get(joint_name)
+        parent_name = ALL_PARENTS.get(joint_name)
         if parent_name is None or parent_name not in self.joints:
             self.joints[joint_name].x,self.joints[joint_name].y = float(new_x),float(new_y)
             return
@@ -242,7 +281,7 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
         if self.move_skeleton.get():
             self.selected_joint,self.drag_mode,cursor = "__ALL__","move_skeleton","fleur"
             self.drag_start_x,self.drag_start_y = event.x,event.y
-            self.move_reference_positions = self._positions(JOINT_NAMES)
+            self.move_reference_positions = self._positions(ALL_NAMES)
         elif joint_name is None:
             self.selected_joint,self.drag_mode,cursor = None,"pan_left","fleur"
             self.pan_last_x,self.pan_last_y = event.x,event.y
@@ -325,7 +364,7 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
             return
         center_px = sum(self.joints[name].x for name in visible)/len(visible)*self.image_width
         center_py = sum(self.joints[name].y for name in visible)/len(visible)*self.image_height
-        self._rotate_points(self._positions(visible),center_px,center_py,math.radians(degrees))
+        self._rotate_points(self._positions(visible+HAND_NAMES),center_px,center_py,math.radians(degrees))
         self.redraw()
 
     def reset_skeleton(self):
@@ -350,6 +389,19 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
             for start,end in (((ratio*width,0),(ratio*width,height)),((0,ratio*height),(width,ratio*height))):
                 self.canvas.create_line(*self.image_to_screen(*start),*self.image_to_screen(*end),fill="#3a3a3a",width=1)
 
+    def draw_hands(self):
+        for side,wrist in HAND_SIDES.items():
+            if not self.hand_visibility[side].get() or not self._visible(wrist):
+                continue
+            for finger in range(5):
+                chain = [wrist]+[f"{side}Hand{finger*4+index}" for index in range(1,5)]
+                points = [self.normalize_to_screen(self.joints[name]) for name in chain]
+                for (x1,y1),(x2,y2) in zip(points,points[1:]):
+                    self.canvas.create_line(x1,y1,x2,y2,fill=FINGER_COLORS[finger],width=2,capstyle=tk.ROUND)
+                for name,(x,y) in zip(chain[1:],points[1:]):
+                    radius,outline = (5,"#ff0000") if name == self.selected_joint else (3,"#ffffff")
+                    self.canvas.create_oval(x-radius,y-radius,x+radius,y+radius,fill=FINGER_COLORS[finger],outline=outline,width=1)
+
     def draw_skeleton_at_scale(self):
         for a,b in BONES:
             if self._visible(a,b):
@@ -364,6 +416,7 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
             self.canvas.create_oval(x-radius,y-radius,x+radius,y+radius,fill=OPENPOSE_COLORS.get(name,"#ffffff"),outline=outline,width=2)
             if self.show_labels.get():
                 self.canvas.create_text(x+10,y,text=name,anchor="w",fill="#ffffff",font=("Arial",9,"bold"))
+        self.draw_hands()
         if self.show_angles.get():
             self.draw_angles()
 
@@ -399,19 +452,8 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
         return image.resize((max(64,int(round(image.width*scale/64))*64),max(64,int(round(image.height*scale/64))*64)),Image.Resampling.LANCZOS)
 
     def load_openpose_detector(self):
-        if self.detector is not None:
-            return
-        body_path = hf_hub_download(repo_id=OPENPOSE_REPO,filename=OPENPOSE_BODY_FILE)
-        try:
-            self.detector_body = Body(body_path)
-        except TypeError:
-            self.detector_body = Body(body_model_path=body_path)
-        if hasattr(self.detector_body,"to"):
-            self.detector_body.to(DEVICE)
-        try:
-            self.detector = OpenposeDetector(self.detector_body)
-        except TypeError:
-            self.detector = OpenposeDetector(body_estimation=self.detector_body)
+        if self.detector is None:
+            self.detector = OpenposeDetector.from_pretrained(OPENPOSE_REPO).to(DEVICE)
 
     def get_pose_body_keypoints(self,pose):
         if hasattr(pose,"body") and hasattr(pose.body,"keypoints"):
@@ -501,22 +543,40 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
                 best_score,best_pose = (valid_count,total_score,parts),pose
         return best_pose
 
-    def _set_pose(self,points):
+    def _set_pose(self,points,hands=None):
         for name in JOINT_NAMES:
             found = name in points
             self.joints[name].x,self.joints[name].y = points[name] if found else DEFAULT_POSE[name]
             self.point_visibility[name].set(found)
-        self.original_pose = self._positions(JOINT_NAMES)
+        for side,wrist in HAND_SIDES.items():
+            self.place_hand_template(side)
+            hand = (hands or {}).get(wrist)
+            self.hand_visibility[side].set(hand is not None)
+            for index,point in enumerate((hand or [])[1:21],1):
+                if point is not None:
+                    self.joints[f"{side}Hand{index}"].x,self.joints[f"{side}Hand{index}"].y = point
+        self.original_pose = self._positions(ALL_NAMES)
 
-    def apply_smart_detected_pose(self,smart_points,inferred):
+    def detected_hands(self,pose,points):
+        hands = {}
+        wrists = [wrist for wrist in HAND_SIDES.values() if wrist in points]
+        for hand in (getattr(pose,"left_hand",None),getattr(pose,"right_hand",None)):
+            hand = [(float(k.x),float(k.y)) if k is not None and (k.x > 0.01 or k.y > 0.01) else None for k in hand or []]
+            found = [point for point in hand if point]
+            if len(found) >= 5 and wrists:
+                cx,cy = sum(p[0] for p in found)/len(found),sum(p[1] for p in found)/len(found)
+                hands[min(wrists,key=lambda wrist:math.hypot(points[wrist][0]-cx,points[wrist][1]-cy))] = hand
+        return hands
+
+    def apply_smart_detected_pose(self,smart_points,inferred,hands=None):
         self.inferred_joints = set(inferred)
-        self._set_pose(smart_points)
+        self._set_pose(smart_points,hands)
         self.selected_joint = None
 
     def detect_pose(self,image):
         self.load_openpose_detector()
         detection_image = self.prepare_detection_image(image)
-        poses = self.detector.detect_poses(np.array(detection_image,dtype=np.uint8),include_hand=False,include_face=False)
+        poses = self.detector.detect_poses(np.array(detection_image,dtype=np.uint8),include_hand=True,include_face=False)
         if not poses:
             raise PoseNotFound("OpenPose did not detect any body pose.")
         best_pose = self.select_best_pose(poses,*detection_image.size)
@@ -525,7 +585,7 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
         points = self.keypoints_to_points(best_pose,*detection_image.size)
         if len(points) < MIN_VALID_KEYPOINTS:
             raise PoseNotFound(f"OpenPose detected only {len(points)} valid body points.")
-        self.apply_smart_detected_pose(*self.smart_complete_points(points))
+        self.apply_smart_detected_pose(*self.smart_complete_points(points),self.detected_hands(best_pose,points))
 
     def initialize_pose_from_original(self):
         if self.original_image is None:
@@ -546,6 +606,9 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
             image = Image.open(path).convert("RGB")
             self.detect_pose(image)
             self.set_editor_image(image)
+            for side in HAND_SIDES:
+                if not self.hand_visibility[side].get():
+                    self.place_hand_template(side)
             self.redraw()
         except Exception as error:
             traceback.print_exc()
@@ -603,14 +666,18 @@ class OpenPoseRigidEditor(ctk.CTkToplevel):
             raise RuntimeError("Upload an image before loading a skeleton JSON.")
         joints = pose_data.get("joints",{})
         self.inferred_joints = set()
-        self._set_pose({name:(float(point[0])/source_width,float(point[1])/source_height) for name in JOINT_NAMES if (point := joints.get(name)) is not None})
+        to_normal = lambda point:(float(point[0])/source_width,float(point[1])/source_height) if point is not None else None
+        hands = {wrist:[to_normal(point) for point in points] for wrist,points in (pose_data.get("hands") or {}).items() if wrist in HAND_SIDES.values()}
+        self._set_pose({name:to_normal(point) for name in JOINT_NAMES if (point := joints.get(name)) is not None},hands)
         self.selected_joint = "__ALL__" if self.move_skeleton.get() else None
 
     def build_pose_json(self):
         if self.image is None:
             raise RuntimeError("No editor image is loaded.")
-        joints = {name:[round(float(self.joints[name].x*self.image_width),4),round(float(self.joints[name].y*self.image_height),4)] for name in JOINT_NAMES if self.point_visibility[name].get()}
-        return {"format":"OpenPose-Stickman-Rigid","version":29,"source":"pose_editor.py","image_width":int(self.image_width),"image_height":int(self.image_height),"joints":joints,"bones":[{"a":a,"b":b} for a,b in BONES if a in joints and b in joints]}
+        to_pixels = lambda name:[round(float(self.joints[name].x*self.image_width),4),round(float(self.joints[name].y*self.image_height),4)]
+        joints = {name:to_pixels(name) for name in JOINT_NAMES if self.point_visibility[name].get()}
+        hands = {wrist:[to_pixels(wrist)]+[to_pixels(f"{side}Hand{index}") for index in range(1,21)] for side,wrist in HAND_SIDES.items() if wrist in joints and self.hand_visibility[side].get()}
+        return {"format":"OpenPose-Stickman-Rigid","version":30,"source":"pose_editor.py","image_width":int(self.image_width),"image_height":int(self.image_height),"joints":joints,"hands":hands,"bones":[{"a":a,"b":b} for a,b in BONES if a in joints and b in joints]}
 
     def _visible_pose_json(self):
         pose_data = self.build_pose_json()

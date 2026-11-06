@@ -1,7 +1,9 @@
+from PIL import Image
 from utils.image_loader import pixel_box
 
 FULL_BOX = 0.0, 0.0, 1.0, 1.0
 MIN_CROP = 0.02
+AUTO_PAD = 0.08
 
 class CropImageMixin:
     @staticmethod
@@ -27,6 +29,33 @@ class CropImageMixin:
 
     def crop_or_full(self):
         return FULL_BOX if self.crop_box is None else self.crop_box
+
+    def remap_mask(self, mask, src, dst, size):
+        full = Image.new('L', self.original_image.size, 0)
+        x1, y1, x2, y2 = pixel_box(src, full.size)
+        full.paste(mask.resize((x2 - x1, y2 - y1), Image.Resampling.NEAREST), (x1, y1))
+        return full.crop(pixel_box(dst, full.size)).resize(size, Image.Resampling.NEAREST)
+
+    def segment_box(self, mask, box):
+        bbox = mask.point(lambda v: 255 if v >= 10 else 0).getbbox()
+        if bbox is None:
+            return box
+        (mw, mh), (l, t, r, b) = mask.size, box
+        x1, x2 = l + bbox[0] / mw * (r - l), l + bbox[2] / mw * (r - l)
+        y1, y2 = t + bbox[1] / mh * (b - t), t + bbox[3] / mh * (b - t)
+        px, py = (x2 - x1) * AUTO_PAD, (y2 - y1) * AUTO_PAD
+        return self.clamp_for_ratio((x1 - px, y1 - py, x2 + px, y2 + py))
+
+    def auto_crop_mask(self, mask, config=None):
+        box = self.crop_or_full()
+        self.crop_box = self.segment_box(mask, box)
+        source = self.prep_input(self.original_image)
+        print('[CROP] Auto crop on segment • segmenting cropped image...')
+        try:
+            self.mask_image = self.make_mask(source, config)
+        except RuntimeError:
+            self.mask_image = self.remap_mask(mask, box, self.crop_box, source.size)
+        return source, self.mask_image.copy()
 
     def get_cropped_image(self, image):
         image = image.convert('RGB')
@@ -172,6 +201,8 @@ class CropImageMixin:
         return x1 <= event.x <= x2 and y1 <= event.y <= y2
 
     def start_crop(self, event):
+        if self.brush_mode:
+            return self.brush_stroke(event, 255)
         if self.manual_mode:
             self.add_manual_segment(event)
             return
@@ -192,6 +223,8 @@ class CropImageMixin:
         self.cropping = True
 
     def drag_crop(self, event):
+        if self.brush_mode:
+            return self.brush_stroke(event, 255)
         if self.manual_mode or not self.cropping or self.input_box is None or self.crop_box_start is None:
             return
         x, y, width, height = self.input_box
@@ -240,6 +273,8 @@ class CropImageMixin:
         self.draw_crop_overlay()
 
     def finish_crop(self, event):
+        if self.brush_mode:
+            return self.end_stroke()
         if self.manual_mode or not self.cropping:
             return
         self.cropping = False

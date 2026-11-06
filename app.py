@@ -50,11 +50,19 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.dtype = None
         self.segmentation = None
         self.manual_mode = False
+        self.brush_mode = False
+        self.stroke = None
+        self.undo_stack = []
+        self.redo_stack = []
+        self.brush_size = ctk.IntVar(value=20)
         self.manual_loading = False
         self.manual_segmenter = None
         self.manual_image = None
         self.manual_base_mask = None
         self.original_image = None
+        self.raw_image = None
+        self.enhanced_image = None
+        self.enhance_loading = False
         self.input_image = None
         self.sd_input_image = None
         self.output_image = None
@@ -75,11 +83,16 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.output_pic = None
         self.input_busy_visual = False
         self.crop_box = None
+        self.seg_box = None
+        self.crop_segmenter = None
+        self.manual_points = []
         self.input_box = None
         self.cropping = False
         self.sd_rec = ctk.BooleanVar(value=True)
         self.esrgan_out = ctk.BooleanVar(value=False)
+        self.esrgan_orig = ctk.BooleanVar(value=False)
         self.full_out = ctk.BooleanVar(value=False)
+        self.auto_crop = ctk.BooleanVar(value=False)
         self.apply_meta = ctk.BooleanVar(value=True)
         self.stop_requested = threading.Event()
         self.closing = False
@@ -167,12 +180,17 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.input_label.grid(row=0, column=0, sticky='w', padx=4, pady=(0, 4))
         self.mask_button_row = ctk.CTkFrame(self.left_frame, fg_color='transparent')
         self.mask_button_row.grid(row=0, column=1, sticky='e', padx=2, pady=(0, 4))
-        self.reload_btn = GradientBtn(self.mask_button_row, text='↻', command=self.reload_mask, width=34, height=34, state='disabled')
-        self.reload_btn.grid(row=0, column=0, sticky='e', padx=(0, 4))
+        self.brush_slider = ctk.CTkSlider(self.mask_button_row, from_=2, to=100, number_of_steps=98, variable=self.brush_size, width=140)
+        self.brush_slider.grid(row=0, column=0, sticky='e', padx=(0, 8))
+        self.brush_slider.grid_remove()
+        self.reload_btn = GradientBtn(self.mask_button_row, text='AUTO', command=self.reload_mask, width=60, height=34, state='disabled')
+        self.reload_btn.grid(row=0, column=1, sticky='e', padx=(0, 4))
         self.manual_btn = GradientBtn(self.mask_button_row, text='✎', command=self.toggle_manual_mode, width=34, height=34, state='disabled')
-        self.manual_btn.grid(row=0, column=1, sticky='e', padx=4)
+        self.manual_btn.grid(row=0, column=2, sticky='e', padx=4)
+        self.brush_btn = GradientBtn(self.mask_button_row, text='🖌', command=self.toggle_brush_mode, width=34, height=34, state='disabled')
+        self.brush_btn.grid(row=0, column=3, sticky='e', padx=4)
         self.clear_seg_btn = GradientBtn(self.mask_button_row, text='🗑', command=self.clear_segments, width=34, height=34, state='disabled')
-        self.clear_seg_btn.grid(row=0, column=2, sticky='e', padx=(4, 0))
+        self.clear_seg_btn.grid(row=0, column=4, sticky='e', padx=(4, 0))
         self.img_box = ctk.CTkFrame(self.left_frame, corner_radius=0, height=680)
         self.left_frame.grid_rowconfigure(1, minsize=680, weight=0)
         self.img_box.grid(row=1, column=0, columnspan=2, sticky='nsew', padx=2, pady=(0, 8))
@@ -208,6 +226,8 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.sd_rec_cb.grid(row=0, column=0, sticky='w', padx=2, pady=3)
         self.apply_meta_cb = ctk.CTkCheckBox(self.preprocessing_row, text='Apply image class, age, gender and view', variable=self.apply_meta, command=self.toggle_meta_prompts)
         self.apply_meta_cb.grid(row=0, column=1, sticky='w', padx=2, pady=3)
+        self.esrgan_orig_cb = ctk.CTkCheckBox(self.preprocessing_row, text='Enhance original image', variable=self.esrgan_orig, command=self.toggle_enhance_orig)
+        self.esrgan_orig_cb.grid(row=1, column=0, sticky='w', padx=2, pady=3)
         ctk.CTkLabel(self.cfg_box, text='MODEL:', anchor='w', width=100).grid(row=1, column=0, sticky='w', padx=(4, 8), pady=(0, 8))
         self.model_menu = ctk.CTkOptionMenu(self.cfg_box, variable=self.model_var, values=list(MODEL_OPTIONS.keys()), command=self.model_changed)
         self.model_menu.grid(row=1, column=1, sticky='ew', padx=2, pady=(0, 8))
@@ -258,10 +278,13 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.out_opts.grid(row=9, column=0, columnspan=2, sticky='ew', padx=2, pady=(0, 6))
         self.out_opts.grid_columnconfigure(0, weight=1)
         self.out_opts.grid_columnconfigure(1, weight=1)
+        self.out_opts.grid_columnconfigure(2, weight=1)
         self.esrgan_cb = ctk.CTkCheckBox(self.out_opts, text='Enhance output image', variable=self.esrgan_out)
         self.esrgan_cb.grid(row=0, column=0, sticky='w', padx=2, pady=3)
         self.full_out_cb = ctk.CTkCheckBox(self.out_opts, text='Full image on output', variable=self.full_out)
         self.full_out_cb.grid(row=0, column=1, sticky='w', padx=2, pady=3)
+        self.auto_crop_cb = ctk.CTkCheckBox(self.out_opts, text='Auto crop on segment', variable=self.auto_crop, command=self.toggle_auto_crop)
+        self.auto_crop_cb.grid(row=0, column=2, sticky='w', padx=2, pady=3)
         self.generate_container = ctk.CTkFrame(self.left_panel, corner_radius=8)
         self.generate_container.grid(row=1, column=0, sticky='ew', pady=(8, 0))
         self.generate_container.grid_columnconfigure(0, weight=1)
@@ -310,6 +333,12 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.in_canvas.bind('<ButtonPress-3>', self.del_manual_segment)
         self.in_canvas.bind('<B1-Motion>', self.drag_crop)
         self.in_canvas.bind('<ButtonRelease-1>', self.finish_crop)
+        self.in_canvas.bind('<B3-Motion>', lambda e: self.brush_stroke(e, 0))
+        self.in_canvas.bind('<ButtonRelease-3>', lambda e: self.end_stroke())
+        self.in_canvas.bind('<Motion>', self.brush_cursor)
+        self.bind('<Control-z>', self.undo_mask)
+        self.bind('<Control-y>', self.redo_mask)
+        self.bind('<Control-Z>', self.redo_mask)
         self.out_canvas.bind('<Configure>', lambda e: self.show_output())
         self.update_autosave()
         self.show_input()
@@ -333,7 +362,7 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.after(0, lambda: callback(*args, **kwargs))
 
     def input_is_busy(self, include_manual=True):
-        return any((self.processing, self.model_loading, self.seg_loading, self.class_loading, include_manual and self.manual_loading))
+        return any((self.processing, self.model_loading, self.seg_loading, self.class_loading, self.enhance_loading, include_manual and self.manual_loading))
 
     def spin_loader(self):
         busy = self.input_is_busy()
@@ -341,6 +370,43 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
             self.input_busy_visual = busy
             self.show_input()
         self.after(80, self.spin_loader)
+
+    def toggle_enhance_orig(self):
+        if self.raw_image is None:
+            return
+        if self.input_is_busy():
+            self.esrgan_orig.set(not self.esrgan_orig.get())
+            return
+        if self.esrgan_orig.get() and self.enhanced_image is None:
+            self.enhance_loading = True
+            self.update_gen_state()
+            threading.Thread(target=self.enhance_worker, daemon=True).start()
+        else:
+            self.set_original()
+
+    def enhance_worker(self):
+        try:
+            self.enhanced_image = enhance(self.raw_image, logger=self.console.log).resize(self.raw_image.size, Image.LANCZOS)
+            print(f'[ENHANCE] Original enhanced • {self.raw_image.width}x{self.raw_image.height}')
+        except Exception as e:
+            print(f'[ENHANCE ERROR] {e}')
+            self.schedule(self.esrgan_orig.set, False)
+        finally:
+            self.enhance_loading = False
+            self.schedule(self.set_original)
+
+    def set_original(self):
+        if self.manual_mode:
+            self.disable_manual_mode()
+        self.original_image = (self.enhanced_image if self.esrgan_orig.get() else self.raw_image).copy()
+        self.input_image = self.original_image.copy()
+        self.sd_input_image = None
+        self.show_input()
+        self.update_gen_state()
+
+    def toggle_auto_crop(self):
+        if self.auto_crop.get():
+            self.full_out.set(True)
 
     def toggle_config(self):
         self.cfg_open = not self.cfg_open
@@ -458,7 +524,7 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
 
     def update_crop_state(self):
         state = 'normal' if self.original_image is not None and not self.processing and not self.seg_loading and not self.manual_loading else 'disabled'
-        if self.manual_mode:
+        if self.manual_mode or self.brush_mode:
             state = 'disabled'
         self.reset_btn.configure(state=state)
         self.ratio_menu.configure(state=state)
@@ -735,6 +801,8 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
             print(f'[CLASSIFY ERROR] {e}')
         finally:
             self.class_loading = False
+            if self.esrgan_orig.get():
+                self.schedule(self.toggle_enhance_orig)
             self.schedule(self.update_gen_state)
             self.schedule(self.update_crop_state)
 
@@ -750,10 +818,14 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
             self.img_name = Path(path).name
             self.cropping = False
             self.original_image = image.copy()
+            self.raw_image = image.copy()
+            self.enhanced_image = None
             self.ratio_var.set('FREE')
             self.crop_box = self.crop_to_ratio('FREE')
             self.input_image = image.copy()
             self.reset_preview_state()
+            self.undo_stack.clear()
+            self.redo_stack.clear()
             self.class_loading = True
             for variable in self.meta_vars():
                 variable.set('NONE')
@@ -761,7 +833,7 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
             self.set_widget_state('normal', self.reload_btn, self.manual_btn, self.clear_seg_btn, self.reset_btn)
             self.show_input()
             self.show_output()
-            print(f'[IMAGE] Loaded {self.img_name}')
+            print(f'[IMAGE] Loaded {self.img_name} • {image.width}x{image.height}')
             threading.Thread(target=self.classify_upload, args=(image.copy(),), daemon=True).start()
         except Exception as e:
             print(f'[IMAGE ERROR] {e}')
@@ -830,8 +902,13 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
                 return
         self.gen_count += 1
         generation_id = self.gen_count
-        source = self.sd_input_image.copy() if self.sd_input_image is not None else None
         mask = self.mask_image.copy() if self.has_valid_mask(self.mask_image) else None
+        if mask is None:
+            self.push_undo()
+        if mask is None and self.auto_crop.get():
+            self.crop_box = None
+            self.sd_input_image = None
+        source = self.sd_input_image.copy() if self.sd_input_image is not None else None
         if mask is None:
             self.mask_src = None
         elif self.mask_src == 'manual':
@@ -896,6 +973,9 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
                 self.after(0, self.update_crop_state)
                 print('[SEGMENT] No input preview segment found • running auto segment...')
                 mask = self.make_mask(source, config)
+                if self.auto_crop.get():
+                    source, mask = self.auto_crop_mask(mask, config)
+                    crop_box = self.crop_box
                 self.mask_image = mask.copy()
                 self.mask_src = 'auto'
                 self.after(0, self.show_input)

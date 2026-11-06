@@ -1,9 +1,13 @@
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 import threading
+import tkinter as tk
 import numpy as np
 from modules.segdinosam2 import SegDinoSAM2, thicken_mask
 from modules.selectsegsam2 import SAM2Segmenter
 from utils.image_loader import pixel_box
+from widgets.crop_img import FULL_BOX
+
+UNDO_LIMIT = 30
 
 def merge_masks(base, mask):
     if base.size != mask.size:
@@ -17,6 +21,11 @@ class SegmentImageMixin:
             return
         base_state = 'normal' if self.original_image is not None and not self.input_is_busy() else 'disabled'
         self.manual_btn.configure(state=base_state)
+        self.brush_btn.configure(state=base_state)
+        if self.brush_mode:
+            self.brush_btn.configure(fg_color='#1f8f3a', hover_color='#176b2c')
+        else:
+            self.brush_btn.reset_colors()
         self.clear_seg_btn.configure(state='normal' if self.original_image is not None else 'disabled')
         if self.manual_mode:
             self.manual_btn.configure(fg_color='#1f8f3a', hover_color='#176b2c')
@@ -35,6 +44,7 @@ class SegmentImageMixin:
         except Exception as e:
             print(f'[CONFIG ERROR] {e}')
             return
+        self.set_brush_mode(False)
         self.manual_mode = True
         self.manual_loading = True
         self.manual_btn.configure(state='disabled')
@@ -55,13 +65,22 @@ class SegmentImageMixin:
             if self.sd_input_image is None:
                 self.prep_input(self.original_image)
             image = self.sd_input_image.copy() if self.sd_input_image is not None else self.input_image.copy()
+            self.manual_points = []
+            self.manual_base_mask = self.mask_image.copy() if self.has_valid_mask(self.mask_image) else None
+            if self.auto_crop.get():
+                image = self.filter_sd_image(self.original_image.convert('RGB'))
+                if self.manual_base_mask is not None:
+                    self.manual_base_mask = self.remap_mask(self.manual_base_mask, self.crop_or_full(), FULL_BOX, image.size)
             self.manual_segmenter = SAM2Segmenter()
             self.manual_segmenter.load_image(image)
+            if self.auto_crop.get():
+                self.crop_segmenter = self.manual_segmenter.fork()
+                self.seg_box = FULL_BOX
             self.manual_image = self.input_image.copy() if self.input_image is not None else self.original_image.copy()
-            self.manual_base_mask = self.mask_image.copy() if self.has_valid_mask(self.mask_image) else None
             print('[SAM2] SAM2 point selection ready • click the image to append segments')
         except Exception as e:
             self.manual_mode = False
+            self.seg_box = None
             print(f'[SAM2 ERROR] {e}')
             self.after(0, lambda err=str(e): print(f'[SAM2 ERROR] {err}'))
         finally:
@@ -70,12 +89,13 @@ class SegmentImageMixin:
     def disable_manual_mode(self):
         self.manual_mode = False
         self.manual_loading = False
-        segmenter = self.manual_segmenter
-        self.manual_segmenter = None
+        segmenters = self.manual_segmenter, self.crop_segmenter
+        self.manual_segmenter = self.crop_segmenter = self.seg_box = None
         self.manual_image = None
         self.manual_base_mask = None
-        if segmenter is not None:
-            segmenter.close()
+        for segmenter in segmenters:
+            if segmenter is not None:
+                segmenter.close()
         self.cleanup_gpu()
         self.reload_btn.configure(state='normal' if self.original_image is not None and not self.processing and not self.seg_loading else 'disabled')
         self.update_crop_state()
@@ -86,6 +106,7 @@ class SegmentImageMixin:
         if point is None:
             return
         image_x, image_y = point
+        self.push_undo()
         self.manual_loading = True
         self.update_manual_btns()
         threading.Thread(target=self.manual_worker, args=(image_x, image_y), daemon=True).start()
@@ -101,7 +122,7 @@ class SegmentImageMixin:
         image_width, image_height = self.manual_image.size
         source_x = max(0, min(image_width - 1, int((event.x - x) / width * image_width)))
         source_y = max(0, min(image_height - 1, int((event.y - y) / height * image_height)))
-        crop_x1, crop_y1, crop_x2, crop_y2 = pixel_box(self.crop_or_full(), self.manual_image.size)
+        crop_x1, crop_y1, crop_x2, crop_y2 = pixel_box(self.seg_box or self.crop_or_full(), self.manual_image.size)
         if not crop_x1 <= source_x < crop_x2 or not crop_y1 <= source_y < crop_y2:
             return None
         segment_width, segment_height = self.manual_segmenter.get_image_size()
@@ -109,11 +130,106 @@ class SegmentImageMixin:
         image_y = min(segment_height - 1, int((source_y - crop_y1) / (crop_y2 - crop_y1) * segment_height))
         return image_x, image_y
 
+    def mask_state(self):
+        return None if self.mask_image is None else self.mask_image.copy(), self.mask_src, self.crop_box
+
+    def push_undo(self):
+        self.undo_stack.append(self.mask_state())
+        del self.undo_stack[:-UNDO_LIMIT]
+        self.redo_stack.clear()
+
+    def undo_mask(self, event=None):
+        self.swap_mask(self.undo_stack, self.redo_stack, event)
+
+    def redo_mask(self, event=None):
+        self.swap_mask(self.redo_stack, self.undo_stack, event)
+
+    def swap_mask(self, source, target, event=None):
+        if isinstance(self.focus_get(), (tk.Entry, tk.Text)) or not source or self.input_is_busy() or self.stroke is not None:
+            return
+        if self.manual_mode:
+            self.disable_manual_mode()
+        target.append(self.mask_state())
+        self.mask_image, self.mask_src, crop_box = source.pop()
+        if crop_box != self.crop_box:
+            self.crop_box = crop_box
+            self.sd_input_image = None
+        self.output_image = None
+        self.show_orig = False
+        self.show_input()
+        self.show_output()
+        self.update_gen_state()
+        return 'break'
+
+    def toggle_brush_mode(self):
+        if self.input_is_busy() or self.original_image is None:
+            return
+        if self.manual_mode:
+            self.disable_manual_mode()
+        self.set_brush_mode(not self.brush_mode)
+
+    def set_brush_mode(self, on):
+        self.brush_mode = on
+        self.brush_slider.grid() if on else self.brush_slider.grid_remove()
+        self.in_canvas.delete('brush_cursor')
+        self.update_crop_state()
+
+    def brush_cursor(self, event):
+        self.in_canvas.delete('brush_cursor')
+        if self.brush_mode:
+            size = self.brush_size.get()
+            self.in_canvas.create_oval(event.x - size, event.y - size, event.x + size, event.y + size, outline='#FFFFFF', width=2, tags='brush_cursor')
+
+    def brush_stroke(self, event, fill):
+        if not self.brush_mode or self.input_box is None or self.input_is_busy():
+            return
+        if self.stroke is None:
+            self.push_undo()
+        x1, y1, x2, y2 = self.crop_display_rect(self.input_box)
+        if self.mask_image is None:
+            box = pixel_box(self.crop_or_full(), self.original_image.size)
+            self.mask_image = Image.new('L', self.sd_input_image.size if self.sd_input_image is not None else (box[2] - box[0], box[3] - box[1]), 0)
+        width, height = self.mask_image.size
+        size = self.brush_size.get()
+        x, y, r = (event.x - x1) / (x2 - x1) * width, (event.y - y1) / (y2 - y1) * height, size * width / (x2 - x1)
+        px, py, pex, pey = self.stroke or (x, y, event.x, event.y)
+        draw = ImageDraw.Draw(self.mask_image)
+        draw.line((px, py, x, y), fill=fill, width=max(1, int(r * 2)))
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=fill)
+        color = '#FF0000' if fill else '#000000'
+        self.in_canvas.create_line(pex, pey, event.x, event.y, fill=color, width=size * 2, capstyle='round', stipple='gray50', tags='brush')
+        self.in_canvas.create_oval(event.x - size, event.y - size, event.x + size, event.y + size, fill=color, outline='', stipple='gray50', tags='brush')
+        self.stroke = x, y, event.x, event.y
+        self.mask_src = 'manual'
+        self.brush_cursor(event)
+
+    def end_stroke(self):
+        if self.stroke is None:
+            return
+        self.stroke = None
+        if not self.has_valid_mask(self.mask_image):
+            self.mask_image = self.mask_src = None
+        self.output_image = None
+        self.show_orig = False
+        self.show_input()
+        self.show_output()
+        self.update_gen_state()
+
     def del_manual_segment(self, event):
+        if self.brush_mode:
+            return self.brush_stroke(event, 0)
         if self.processing or self.manual_loading:
             return
         point = self.manual_point(event)
-        if point is None or not self.manual_segmenter.remove_segment_at(*point):
+        index = None if point is None else self.manual_segmenter.remove_segment_at(*point)
+        if index is None:
+            return
+        self.push_undo()
+        if self.seg_box is not None:
+            self.manual_points.pop(index)
+            self.manual_loading = True
+            self.update_manual_btns()
+            threading.Thread(target=self.manual_worker, daemon=True).start()
             return
         mask = self.manual_segmenter.get_mask()
         manual_mask = self.adjust_mask(mask * 255, *self.mask_settings()) if np.any(mask) else None
@@ -128,14 +244,19 @@ class SegmentImageMixin:
         self.show_output()
         self.update_gen_state()
 
-    def manual_worker(self, image_x, image_y):
+    def manual_worker(self, image_x=None, image_y=None):
         try:
-            mask = self.manual_segmenter.select_point(image_x, image_y, positive=True)
-            mask = self.adjust_mask(mask, *self.mask_settings())
-            if self.has_valid_mask(self.mask_image):
-                mask = merge_masks(self.mask_image, mask)
-            self.mask_image = mask
-            self.mask_src = 'manual'
+            if self.seg_box is not None:
+                if image_x is not None:
+                    width, height = self.manual_segmenter.get_image_size()
+                    self.manual_segmenter.select_point(image_x, image_y, positive=True)
+                    self.manual_points.append((image_x / width, image_y / height))
+                self.refine_manual()
+            else:
+                mask = self.manual_segmenter.select_point(image_x, image_y, positive=True)
+                mask = self.adjust_mask(mask, *self.mask_settings())
+                self.mask_image = merge_masks(self.mask_image, mask) if self.has_valid_mask(self.mask_image) else mask
+            self.mask_src = 'manual' if self.mask_image is not None else None
             self.output_image = None
             self.show_orig = False
             self.after(0, self.show_input)
@@ -146,11 +267,35 @@ class SegmentImageMixin:
         finally:
             self.finish_manual_load()
 
+    def refine_manual(self):
+        base = self.manual_base_mask if self.has_valid_mask(self.manual_base_mask) else None
+        mask = Image.fromarray(self.manual_segmenter.get_mask().astype(np.uint8) * 255, 'L')
+        mask = mask if base is None else merge_masks(base, mask)
+        if not self.has_valid_mask(mask):
+            self.mask_image = None
+            return
+        self.crop_box = self.segment_box(mask, FULL_BOX)
+        source = self.prep_input(self.original_image)
+        l, t, r, b = self.crop_box
+        self.crop_segmenter.load_image(source)
+        for x, y in self.manual_points:
+            if l <= x < r and t <= y < b:
+                self.crop_segmenter.add_point_segment((x - l) / (r - l) * source.width, (y - t) / (b - t) * source.height)
+        refined = self.crop_segmenter.get_mask()
+        mask = None if base is None else self.remap_mask(base, FULL_BOX, self.crop_box, source.size)
+        if np.any(refined):
+            refined = self.adjust_mask(refined * 255, *self.mask_settings())
+            mask = refined if mask is None else merge_masks(mask, refined)
+        self.mask_image = mask
+        print('[CROP] Auto crop on segment • segmented cropped image')
+
     def clear_segments(self):
         if self.processing or self.manual_loading:
             return
+        self.push_undo()
         if self.manual_segmenter is not None:
             self.manual_segmenter.clear_all_segments()
+        self.manual_points = []
         self.reset_preview_state()
         self.generate_btn.configure(state='disabled')
         print('[SEGMENT] All manually appended segments removed')
@@ -199,6 +344,8 @@ class SegmentImageMixin:
             print('[MASK] Building mask...')
             mask = self.make_mask(image)
             self.mask_image = mask.copy()
+            if self.auto_crop.get():
+                mask = self.auto_crop_mask(mask)[1]
             self.mask_src = 'auto'
             self.after(0, self.show_input)
             self.after(0, self.show_output)
@@ -223,7 +370,10 @@ class SegmentImageMixin:
         except Exception as e:
             print(f'[CONFIG ERROR] {e}')
             return
+        self.push_undo()
         self.reset_preview_state()
+        if self.auto_crop.get():
+            self.crop_box = None
         self.generate_btn.configure(state='disabled')
         self.reload_btn.configure(state='disabled')
         self.update_manual_btns()

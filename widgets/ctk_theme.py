@@ -28,7 +28,11 @@ class ConfigCTkTheme:
 			theme_path = default_theme_path
 
 		ctk.set_appearance_mode(mode if mode in {'system', 'light', 'dark'} else 'system')
+		ctk.set_default_color_theme('blue')
+		base_theme = deepcopy(ctk.ThemeManager.theme)
 		ctk.set_default_color_theme(str(theme_path))
+		for section, values in base_theme.items():
+			ctk.ThemeManager.theme[section] = {**values, **ctk.ThemeManager.theme.get(section, {})}
 
 		if root is not None:
 			from widgets.ctk_utils import CanvasCTk, GradientBtn

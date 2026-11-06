@@ -13,6 +13,26 @@ VID_TAGS = {'Fade Vid': 'FD', 'Tearing Vid': 'TR', 'Eye Vid': 'EY', 'Crop Vid': 
 
 _DEPTHFLOW_SCENE = None
 
+def nvenc_ok(size):
+    import torch
+    return torch.cuda.is_available() and max(size) <= 4096
+
+def writer_params(size, quality):
+    return dict(codec='h264_nvenc', quality=None, output_params=['-preset', 'p4', '-rc', 'vbr', '-cq', str(31 - 2 * quality), '-b:v', '0']) if nvenc_ok(size) else dict(codec='libx264', quality=quality)
+
+def torch_device():
+    import torch
+    return 'cuda' if torch.cuda.is_available() else 'cpu'
+
+def post_depth(depth):
+    import torch, torch.nn.functional as F
+    with torch.no_grad():
+        x = torch.from_numpy(np.ascontiguousarray(depth, np.float32)).to(torch_device())[None, None]
+        k = torch.exp(-0.5 * (torch.arange(-2, 3, device=x.device, dtype=x.dtype) / 0.6) ** 2)
+        k = k / k.sum()
+        x = F.conv2d(F.conv2d(F.pad(x, (2, 2, 2, 2), mode='replicate'), k.view(1, 1, 1, 5)), k.view(1, 1, 5, 1))
+        return F.max_pool2d(x, 5, 1, 2)[0, 0].cpu().numpy()
+
 def depthflow_estimator():
     from depthflow.estimators.anything import DepthAnythingV2
     return DepthAnythingV2(model='base')
@@ -48,26 +68,34 @@ def depthflow_scene():
                         break
                     index += 1
                     if not np.array_equal(upcoming[0], frame):
-                        frame, depth = upcoming[0], self.estimator._post(upcoming[1][..., 0].astype(np.float32) / 255)
+                        frame, depth = upcoming[0], post_depth(upcoming[1][..., 0].astype(np.float32) / 255)
                         h, w = depth.shape[:2]
                         self.subject = 0.85 * self.subject + 0.15 * float(np.median(depth[h // 4:h * 3 // 4, w // 4:w * 3 // 4]))
                         self.image.from_numpy(frame)
                         self.depth.from_numpy(depth)
                 self.current[:] = [frame, depth, index]
-            def wave(self, first, *harmonics):
-                return sum(a * math.sin(k * self.cycle + self.phases[(first + i) % len(self.phases)]) for i, (k, a) in enumerate(harmonics))
+            def wave(self, first, *octaves):
+                return sum(a * math.sin(2 * math.pi * f * self.time + self.phases[(first + i) % len(self.phases)]) for i, (f, a) in enumerate(octaves))
+            def export(self, output, size, fps, seconds):
+                if nvenc_ok(size):
+                    self.ffmpeg.h264_nvenc(cq=20)
+                else:
+                    self.ffmpeg.h264(preset='faster')
+                self.main(output=str(output), width=None, height=None, fps=fps, time=seconds, ssaa=1.5, quality=80)
             def update(self):
                 if self.video is not None:
                     self.follow_video()
-                push = (1 - math.cos(self.cycle)) / 2
-                sway = self.wave(0, (1, 0.6), (2, 0.3), (3, 0.1))
-                shake = self.wave(3, (9, 0.5), (13, 0.3), (17, 0.2))
-                self.state.height = 0.2
+                tau = min(max(self.cycle / (2 * math.pi), 0), 1)
+                push = tau ** 3 * (10 - 15 * tau + 6 * tau * tau)
+                breath = self.wave(0, (0.23, 1))
+                drift = (self.wave(1, (0.11, 0.6), (0.19, 0.3), (0.37, 0.1)), self.wave(4, (0.13, 0.6), (0.23, 0.3), (0.41, 0.1)))
+                jitter = (self.wave(7, (2.3, 0.5), (3.7, 0.3), (5.9, 0.2)), self.wave(10, (2.9, 0.5), (4.3, 0.3), (6.7, 0.2)))
+                self.state.height = 0.2 + 0.015 * breath
                 self.state.isometric = 0.65
                 self.state.steady = self.state.focus = self.subject
-                self.state.dolly = 1.0 * push
-                self.state.zoom = 0.93
-                self.state.offset = (0.3 * sway + 0.03 * shake, 0.14 * self.wave(6, (1, 0.6), (2, 0.4)) + 0.04 * math.sin(10 * self.cycle) + 0.02 * self.wave(9, (11, 0.6), (15, 0.4)))
+                self.state.dolly = 0.9 * push
+                self.state.zoom = 0.93 + 0.005 * breath
+                self.state.offset = (0.22 * drift[0] + 0.012 * jitter[0], 0.1 * drift[1] + 0.02 * breath + 0.012 * jitter[1])
         _DEPTHFLOW_SCENE = AliveScene
     return _DEPTHFLOW_SCENE
 
@@ -126,7 +154,7 @@ class SaveOutputMixin:
         out = self.output_image.convert('RGB')
         size = (out.width // 2 * 2, out.height // 2 * 2)
         orig = (self.original_image if self.full_out.get() else (self.sd_input_image or self.original_image)).convert('RGB')
-        print(f'[RENDER] Rendering {name}...')
+        print(f'[RENDER] Rendering {name} • {size[0]}x{size[1]}...')
         trans = {'Fade Vid': lambda parts: (0.5, Image.blend, Image.blend), 'Tearing Vid': lambda parts: (0.8, self.claw_trans(size), self.claw_trans(size)), 'Eye Vid': lambda parts: (1.8, *[self.blink_trans(size)] * 2),
                  'Crop Vid': lambda parts: (1.5, *[self.crop_trans(size, (self.body_point(parts, 0.75) or (0, size[1] / 2))[1])] * 2),
                  'Down Vid': None}[name]
@@ -140,13 +168,14 @@ class SaveOutputMixin:
         self.last_dir = path.parent
         out = self.output_image.convert('RGB')
         out = out.crop((0, 0, out.width // 2 * 2, out.height // 2 * 2))
-        print('[RENDER] Rendering Alive Vid...')
-        threading.Thread(target=self.write_alive, args=(path, out), daemon=True).start()
+        orig = (self.original_image if self.full_out.get() else (self.sd_input_image or self.original_image)).convert('RGB')
+        print(f'[RENDER] Rendering Alive Vid • {out.width}x{out.height}...')
+        threading.Thread(target=self.write_alive, args=(path, out, orig), daemon=True).start()
 
     @classmethod
-    def write_alive(cls, path, img):
+    def write_alive(cls, path, img, orig=None):
         try:
-            cls.write_depthflow(path, img)
+            cls.write_depthflow(path, img, orig)
             print('[SAVE] Alive Vid Saved')
         except Exception as e:
             print(f'[SAVE ERROR] {e}')
@@ -178,12 +207,12 @@ class SaveOutputMixin:
                 scene = depthflow_scene()(backend='headless', estimator=depthflow_estimator())
                 frames = zip(*readers)
                 first, first_depth = next(frames)
-                depth = scene.estimator._post(first_depth[..., 0].astype(np.float32) / 255)
+                depth = post_depth(first_depth[..., 0].astype(np.float32) / 255)
                 h, w = depth.shape[:2]
                 scene.subject = float(np.median(depth[h // 4:h * 3 // 4, w // 4:w * 3 // 4]))
                 scene.input(image=first, depth=depth)
                 scene.video, scene.current = frames, [first, depth, 0]
-                scene.main(output=str(path), width=None, height=None, fps=fps, time=seconds, ssaa=1.5, quality=80)
+                scene.export(path, first.shape[1::-1], fps, seconds)
         finally:
             for reader in readers:
                 reader.close()
@@ -191,7 +220,7 @@ class SaveOutputMixin:
             clear_gpu()
 
     @classmethod
-    def write_depthflow(cls, path, img, seconds=5, fps=30):
+    def write_depthflow(cls, path, img, orig=None, seconds=5, fps=30):
         scene = None
         try:
             with contextlib.redirect_stderr(io.StringIO()):
@@ -202,12 +231,12 @@ class SaveOutputMixin:
                     depth = scene.estimator.estimate(np.asarray(img))
                 finally:
                     hf_logging.set_verbosity(verbosity)
-                parts = cls.parse_body(img)
+                parts = cls.parse_body(orig or img)
                 h, w = depth.shape[:2]
                 body = cv2.resize(np.logical_or.reduce(list(parts.values())).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool) if parts else None
                 scene.subject = float(np.median(depth[body] if body is not None and body.any() else depth[h // 4:h * 3 // 4, w // 4:w * 3 // 4]))
                 scene.input(image=img, depth=depth)
-                scene.main(output=str(path), width=None, height=None, fps=fps, time=seconds, ssaa=1.5, quality=80)
+                scene.export(path, img.size, fps, seconds)
         finally:
             scene = None
             clear_gpu()
@@ -229,16 +258,22 @@ class SaveOutputMixin:
 
     @staticmethod
     def reveal_trans(size):
+        import torch
         w, h = size
-        rng = np.random.default_rng()
+        rng, dev = np.random.default_rng(), torch_device()
         xs = np.arange(w)
         noise = lambda n, amp: np.interp(xs, np.linspace(0, w - 1, n), rng.uniform(-amp, amp, n)).astype(np.float32)
-        edge, lead = noise(6, 0.08 * h) + noise(25, 0.03 * h) + noise(120, 0.008 * h), noise(5, 0.06 * h)
-        y = np.arange(h, dtype=np.float32)[:, None]
+        edge, lead = (torch.from_numpy(a).to(dev) for a in (noise(6, 0.08 * h) + noise(25, 0.03 * h) + noise(120, 0.008 * h), noise(5, 0.06 * h)))
+        y = torch.arange(h, device=dev, dtype=torch.float32)[:, None]
         feather = max(h / 400, 1)
+        uploaded = {}
+        def gpu(img):
+            if id(img) not in uploaded:
+                uploaded[id(img)] = img, torch.from_numpy(np.array(img)).to(dev, torch.float32)
+            return uploaded[id(img)][1]
         def reveal(a, b, front, wobble=0):
-            alpha = np.clip((front + edge + lead * wobble - y) / feather + 0.5, 0, 1)[..., None]
-            return Image.fromarray((np.asarray(b) * alpha + np.asarray(a) * (1 - alpha)).astype(np.uint8))
+            alpha = ((front + edge + lead * wobble - y) / feather + 0.5).clamp(0, 1)[..., None]
+            return Image.fromarray(torch.lerp(gpu(a), gpu(b), alpha).to(torch.uint8).cpu().numpy())
         return reveal
 
     @staticmethod
@@ -259,20 +294,22 @@ class SaveOutputMixin:
 
     @staticmethod
     def claw_trans(size, swipes=3, marks=4):
+        import torch
         w, h = size
-        rng = np.random.default_rng()
+        rng, dev = np.random.default_rng(), torch_device()
         diag = float(np.hypot(w, h))
-        y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+        y, x = torch.meshgrid(torch.arange(h, device=dev, dtype=torch.float32), torch.arange(w, device=dev, dtype=torch.float32), indexing='ij')
         grid = np.arange(int(2 * diag) + 1)
         noise = lambda n, amp: np.interp(grid, np.linspace(0, 2 * diag, n), rng.uniform(-amp, amp, n)).astype(np.float32)
-        groups, kicks = [], []
+        gpu = lambda a: torch.from_numpy(a).to(dev)
+        groups, kicks, cache = [], [], [None, None]
         for g in range(swipes):
             ang = rng.uniform(0, np.pi)
             kicks.append((0.15 * g, ang + rng.choice([0, np.pi]), rng.choice([-1, 1])))
             cx, cy = w / 2 + rng.uniform(-0.08, 0.08) * diag, h / 2 + rng.uniform(-0.08, 0.08) * diag
             u, v = (x - cx) * np.cos(ang) + (y - cy) * np.sin(ang), (y - cy) * np.cos(ang) - (x - cx) * np.sin(ang)
             v -= rng.uniform(-0.3, 0.3) / diag * u * u
-            groups.append((u, v, np.clip(u + diag, 0, 2 * diag).astype(np.int32), [((k - (marks - 1) / 2) * 0.045 * diag, rng.uniform(-0.04, 0.04) * diag, rng.uniform(0.3, 0.55) * diag, noise(30, 0.35) + noise(140, 0.15), noise(30, 0.35) + noise(140, 0.15), noise(12, 0.006 * diag), 0.15 * g + 0.02 * k) for k in range(marks)]))
+            groups.append((u, v, (u + diag).clamp(0, 2 * diag).long(), [((k - (marks - 1) / 2) * 0.045 * diag, rng.uniform(-0.04, 0.04) * diag, rng.uniform(0.3, 0.55) * diag, gpu(noise(30, 0.35) + noise(140, 0.15)), gpu(noise(30, 0.35) + noise(140, 0.15)), gpu(noise(12, 0.006 * diag)), 0.15 * g + 0.02 * k) for k in range(marks)]))
         ease = lambda t: t * t * (3 - 2 * t)
         def shake(img, t):
             amp, dx, dy, rot = 0, 0, 0, 0
@@ -285,22 +322,27 @@ class SaveOutputMixin:
                 return img
             tx, ty, sr = dx * 0.005 * diag, dy * 0.005 * diag, abs(np.sin(np.radians(0.3 * rot)))
             s = 1.005 + 2 * max((abs(tx) + h * sr / 2) / w, (abs(ty) + w * sr / 2) / h)
-            img = img.rotate(0.3 * rot, Image.Resampling.BICUBIC, translate=(tx, ty))
-            return img.resize((w, h), Image.Resampling.BICUBIC, box=(w * (1 - 1 / s) / 2, h * (1 - 1 / s) / 2, w * (1 + 1 / s) / 2, h * (1 + 1 / s) / 2))
-        def claw(a, b, t):
-            if t >= 1:
-                return b
-            hole = np.zeros((h, w), bool)
+            m = cv2.getRotationMatrix2D((w / 2, h / 2), 0.3 * rot, s)
+            m[:, 2] += (s * tx, s * ty)
+            return Image.fromarray(cv2.warpAffine(np.asarray(img), m, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT))
+        def mask(t):
+            hole = torch.zeros((h, w), dtype=torch.bool, device=dev)
             grow = 0.6 * diag * ease(min(max((t - 0.4) / 0.6, 0), 1)) ** 3
             for u, v, ui, mks in groups:
                 for off, shift, length, n1, n2, wob, delay in mks:
                     p = ease(min(max((t - delay) / 0.15, 0), 1))
                     if p <= 0:
                         continue
-                    taper = np.sqrt(np.clip(1 - np.abs(u - shift) / (p * length + 2 * grow), 0, 1))
+                    taper = (1 - (u - shift).abs() / (p * length + 2 * grow)).clamp(0, 1).sqrt()
                     d = v - off - wob[ui]
-                    hole |= np.abs(d) < (0.006 * diag + grow) * taper * (1 + np.where(d < 0, n1[ui], n2[ui]))
-            return shake(Image.fromarray(np.where(hole[..., None], np.asarray(b), np.asarray(a))), t)
+                    hole |= d.abs() < (0.006 * diag + grow) * taper * (1 + torch.where(d < 0, n1[ui], n2[ui]))
+            return hole.cpu().numpy()
+        def claw(a, b, t):
+            if t >= 1:
+                return b
+            if cache[0] != t:
+                cache[:] = [t, mask(t)]
+            return shake(Image.fromarray(np.where(cache[1][..., None], np.asarray(b), np.asarray(a))), t)
         return claw
 
     @staticmethod
@@ -403,7 +445,21 @@ class SaveOutputMixin:
 
     @staticmethod
     def draw_hands(img, hands, depth=False):
-        frame = np.asarray(img, dtype=np.float32).copy()
+        if not hands:
+            return img
+        full = np.asarray(img)
+        x0, y0 = (int(max(min(p[k] - 5 * p[2] for p in hands), 0)) for k in (0, 1))
+        x1, y1 = (int(min(max(p[k] + 5 * p[2] for p in hands), n)) for k, n in ((0, full.shape[1]), (1, full.shape[0])))
+        if x0 >= x1 or y0 >= y1:
+            return img
+        band = SaveOutputMixin.draw_hands_band(full[y0:y1, x0:x1], [(x - x0, y - y0, *rest) for x, y, *rest in hands], depth)
+        full = full.copy()
+        full[y0:y1, x0:x1] = band
+        return Image.fromarray(full)
+
+    @staticmethod
+    def draw_hands_band(band, hands, depth):
+        frame = band.astype(np.float32)
         h, w = frame.shape[:2]
         for x, y, r, lift, *soft in hands:
             if not soft or not any(soft[0]):
@@ -418,7 +474,9 @@ class SaveOutputMixin:
             pull = np.exp(-(d / (2.2 * r)) ** 2) * np.clip(1 - (d / reach) ** 2, 0, 1)
             dent = press * np.exp(-(d / (1.5 * r)) ** 2)
             sink = 0.06 * r * dent * np.clip(d / r, 0, 1)
-            frame[y0:y1, x0:x1] = cv2.remap(frame, xx - 0.5 - drag_x * pull + dx / d * sink, yy - 0.5 - drag_y * pull + dy / d * sink, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+            map_x = (xx - 0.5 - drag_x * pull + dx / d * sink).astype(np.float32)
+            map_y = (yy - 0.5 - drag_y * pull + dy / d * sink).astype(np.float32)
+            frame[y0:y1, x0:x1] = cv2.remap(frame, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
             frame[y0:y1, x0:x1] = frame[y0:y1, x0:x1] - (9 * dent)[..., None] if depth else frame[y0:y1, x0:x1] * (1 - 0.03 * dent)[..., None]
         boxes = []
         for x, y, r, lift, *_ in hands:
@@ -449,15 +507,15 @@ class SaveOutputMixin:
                 shade *= 1 - 0.18 * np.clip((d - 0.82 * r) / (0.18 * r), 0, 1)
                 color = shade[..., None] * np.array([255, 248, 242], np.float32)
             frame[y0:y1, x0:x1] = region * (1 - alpha) + color * alpha
-        return Image.fromarray(np.clip(frame, 0, 255).astype(np.uint8))
+        return np.clip(frame, 0, 255).astype(np.uint8)
 
-    def down_steps(self, out, parts):
-        w, h = out.size
+    def down_steps(self, orig, parts):
+        w, h = orig.size
         reveal, margin = self.reveal_trans((w, h)), 0.2 * h
         smooth = lambda t: t * t * (3 - 2 * t)
         mj = lambda s: s ** 3 * (10 - 15 * s + 6 * s * s)
         left, right = self.body_sides(parts, (w, h))
-        head = self.head_points(out, parts)
+        head = self.head_points(orig, parts)
         r = float(np.clip(0.33 * head[2] if head else 0.05 * min(w, h), 0.025 * min(w, h), 0.08 * min(w, h)))
         uppers = [parts[k] for k in ('torso', 'top', 'dress') if k in parts]
         upper_y = float(np.nonzero(np.logical_or.reduce(uppers).any(axis=1))[0].min()) if uppers else h * 0.3
@@ -566,9 +624,9 @@ class SaveOutputMixin:
         zoom = lambda img, a, b, t, ease=smooth: img.resize((w, h), Image.Resampling.BICUBIC, box=tuple(x + (y - x) * ease(t) for x, y in zip(a, b)))
         full = (0, 0, w, h)
         top = self.face_box(out) or self.face_box(orig) or (w / 4, 0, w * 3 / 4, h / 2)
-        parts = self.parse_body(out)
+        parts = self.parse_body(orig)
         if name == 'Down Vid':
-            steps = self.down_steps(out, parts)
+            steps = self.down_steps(orig, parts)
         else:
             bw, bh, hip = top[2] - top[0], top[3] - top[1], self.body_point(parts, 1.15)
             x0, y0 = top[0], h - bh
@@ -589,7 +647,7 @@ class SaveOutputMixin:
                 print(f'[ALIVE] Depth estimation failed: {e}')
                 depths = None
             total, sources = 0, [(temp / 'still.mp4', (orig, out))] + ([(temp / 'depth.mp4', depths)] if depths else [])
-            writers = [imageio.get_writer(file, fps=fps, codec='libx264', quality=10 if k else 9, macro_block_size=1) for k, (file, _) in enumerate(sources)]
+            writers = [imageio.get_writer(file, fps=fps, macro_block_size=1, **writer_params(out.size, 10 if k else 9)) for k, (file, _) in enumerate(sources)]
             try:
                 for dur, frame, *extra in steps:
                     hands, cam = (extra + [None, None])[:2]

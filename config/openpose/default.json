@@ -20,5 +20,8 @@
     "face_crop_scale": 2.4,
     "face_mask_expand_x": 0.1,
     "face_mask_expand_y": 0.12,
-    "face_mask_feather": 0.04
+    "face_mask_feather": 0.04,
+    "detail_strength": 0.3,
+    "hand_refinement_strength": 0.55,
+    "foot_refinement_strength": 0.45
 }

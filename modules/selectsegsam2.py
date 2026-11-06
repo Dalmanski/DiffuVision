@@ -73,6 +73,12 @@ class SAM2Segmenter:
         self.predictor = SAM2ImagePredictor(self.model)
         print(f"[SAM2] SAM 2 ({SAM2_CKPT_NAME}, {SAM2_CONFIG_NAME}) loaded.")
 
+    def fork(self):
+        other = SAM2Segmenter(self.repo_dir)
+        other.model = self.model
+        other.predictor = SAM2ImagePredictor(self.model)
+        return other
+
     def load_image(self, image):
         if isinstance(image, str):
             image = Image.open(image).convert("RGB")
@@ -143,8 +149,8 @@ class SAM2Segmenter:
                 self.accumulated_mask = np.zeros_like(self.accumulated_mask, dtype=bool)
                 for segment in self.segments:
                     self.accumulated_mask |= segment
-                return True
-        return False
+                return index
+        return None
 
     def add_point_segment(self, x, y, positive=True, prefer_smallest=True, mask_index=None):
         self.add_point(x, y, positive)

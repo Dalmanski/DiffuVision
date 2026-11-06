@@ -108,6 +108,7 @@
         "height": 16,
         "button_length": 16,
         "button_corner_radius": 1000,
+        "border_width": 0,
         "fg_color": ["#C0C0C0", "#333333"],
         "progress_color": ["#FF9000", "#FF9000"],
         "button_color": ["#FF9000", "#FF9000"],
