@@ -29,3 +29,6 @@ Thumbs.db
 
 config/sd/chili
 config/sd/chili.json
+
+# Generated images
+output/

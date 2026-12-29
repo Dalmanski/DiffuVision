@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 from torch.nn.functional import normalize
-from transformers import CLIPModel, CLIPProcessor
+from transformers import AutoImageProcessor, AutoModelForImageClassification, CLIPModel, CLIPProcessor
 from utils.image_loader import load_image
 from utils.model_utils import load_hf_model
 REAL = 'photorealistic'
@@ -44,18 +44,24 @@ VIEW_GROUPS = [Fview, Tview, Bview, SIDE, Uview]
 SIDE_INDEX = VIEW_GROUPS.index(SIDE)
 TOP_INDEX = VIEW_GROUPS.index(Tview)
 BOTTOM_INDEX = VIEW_GROUPS.index(Uview)
-FRONT_BACK = [VIEW_GROUPS.index(Fview), VIEW_GROUPS.index(Bview)]
 VIEW_PHRASES = ['facing the camera', 'seen from a high angle looking down at the head and shoulders from above', 'seen from behind with their back to the camera', 'seen in profile from the side facing left with the nose and chin visible', 'seen in profile from the side facing right with the nose and chin visible', 'seen from a low angle looking up from below with the legs closest to the camera and the sky behind']
-CLASS_SUBJECTS = ['person', 'human', *[f'{name} person' for name in GENDER_NAMES]]
 VIEW_SUBJECTS = ['person', 'character', 'object']
-CLASS_TEMPLATES = [['a real photograph of a {s}', 'a candid photo of a {s} taken with a camera', 'a photo of a real {s} with natural skin texture and a real background', 'a DSLR portrait photo of a {s}', 'a smartphone photo of a {s} posted on social media', 'a photo of a {s} outdoors in natural lighting', 'a fashion photo of a real {s} wearing clothes standing on a street', 'a screenshot of a video of a real {s}', 'a photo'], ['anime artwork of a {s}', 'an anime illustration of a {s} with flat colors and outlines', 'a hand drawn anime {s}', 'an anime screenshot'], ['a 3D rendered CGI image of a {s}', 'a 3D model of a {s} rendered in Unreal Engine', 'a Blender 3D character render of a {s}', 'a video game character render with plastic skin'], ['a cartoon illustration of a {s}', 'a 2D comic style cartoon drawing of a {s}', 'a western cartoon']]
+CLASS_PROMPTS = [['a photo', 'a real photograph taken with a camera', 'a photograph of a person', 'a fashion runway photo', 'an old photo', 'a street photo', 'a portrait photo'], ['anime style art', 'anime girl', 'anime boy', 'manga page', 'japanese anime illustration', 'anime screenshot', 'chibi anime character', 'anime character in armor', 'anime mecha robot', 'cel shaded anime character', 'anime key visual', 'full body anime character'], ['3d render', '3d animated film still', '3d character render', 'cgi animation', 'video game screenshot with 3d graphics', 'blender render', 'unreal engine character'], ['western animated tv show', 'cartoon character', 'flat 2d cartoon', 'american cartoon still', 'comic book art', 'disney 2d animation still']]
+# Added to the CLIP similarity of each class (same order as CLASS_NAMES): CLIP over-predicts drawn and 3d styles on real photos.
+CLASS_BIAS = [0.0, -0.01, -0.01, -0.015]
 VIEW_TEMPLATES = ['a {label} of a {s}', 'a photo of a {s} {phrase}', 'a {s} {phrase}', 'an orthographic {label} of a {s}']
 MODEL_NAME = 'openai/clip-vit-base-patch16'
+AGE_MODEL_NAME = 'dima806/fairface_age_image_detection'
+AGE_MIDPOINTS = {'0-2': 1, '3-9': 6, '10-19': 15, '20-29': 25, '30-39': 35, '40-49': 45, '50-59': 55, '60-69': 65, 'more than 70': 77}
+AGE_LIMITS = [13, 20, 30, 45, 65]
+# Share of the FairFace age model; the rest is CLIP. FairFace alone is weaker on full scenes, CLIP alone on close-ups.
+AGE_WEIGHT = 0.7
 POSE_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task'
 POSE_PATH = Path(__file__).resolve().parent / 'pose_landmarker_full.task'
-SIDE_RATIO = 1.0
-LOWER_RATIO = 1.0
-VERTICAL_PENALTY = 0.3
+# Signed shoulder width / torso length: about +0.6 facing the camera, +0.2 in profile, -0.6 from behind.
+FRONT_MIN = 0.45
+BACK_MAX = -0.2
+VERTICAL_MIN = 0.6
 
 def _short(error):
     return f'{type(error).__name__}: {str(error)[:300]}'
@@ -85,27 +91,40 @@ def _load_pose():
 
 MP, POSE, POSE_ERROR = _load_pose()
 print(f'[POSE] Pose landmarker: {"ready" if POSE else "unavailable - " + POSE_ERROR}')
-CLASS_PROMPTS = [list(dict.fromkeys(template.format(s=subject) for template in templates for subject in CLASS_SUBJECTS)) for templates in CLASS_TEMPLATES]
 VIEW_PROMPTS = [[template.format(label=label, phrase=phrase, s=subject) for template in VIEW_TEMPLATES for subject in VIEW_SUBJECTS] for label, phrase in zip(VIEW_LABELS, VIEW_PHRASES)]
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'[DEVICE] Using {device}')
 print('[CLIP] Loading CLIP model...')
 processor = load_hf_model(CLIPProcessor, MODEL_NAME, use_fast=False)
-model = load_hf_model(CLIPModel, MODEL_NAME).to(device)
+model = load_hf_model(CLIPModel, MODEL_NAME, torch_dtype=torch.float16 if device.type == 'cuda' else torch.float32).to(device)
 model.eval()
 
 def _encode_text(prompts):
     inputs = processor(text=prompts, return_tensors='pt', padding=True).to(device)
     with torch.no_grad():
-        return normalize(model.get_text_features(**inputs), dim=-1)
+        return normalize(model.get_text_features(**inputs).float(), dim=-1)
 
 def _encode_groups(groups):
     return torch.stack([normalize(_encode_text(prompts).mean(dim=0), dim=0) for prompts in groups])
 CLASS_EMBEDDINGS = _encode_groups(CLASS_PROMPTS)
+CLASS_OFFSET = torch.tensor(CLASS_BIAS, device=device)
 GENDER_EMBEDDINGS = _encode_groups(GENDER_PROMPTS)
 AGE_EMBEDDINGS = _encode_groups(AGE_PROMPTS)
 VIEW_EMBEDDINGS = _encode_groups(VIEW_PROMPTS)
 VIEW_GROUP_EMB = torch.cat([VIEW_EMBEDDINGS[:3], normalize(VIEW_EMBEDDINGS[3:5].mean(dim=0, keepdim=True), dim=-1), VIEW_EMBEDDINGS[5:]])
+
+def _load_age():
+    try:
+        dtype = torch.float16 if device.type == 'cuda' else torch.float32
+        age_processor = load_hf_model(AutoImageProcessor, AGE_MODEL_NAME, use_fast=False)
+        age_model = load_hf_model(AutoModelForImageClassification, AGE_MODEL_NAME, torch_dtype=dtype).to(device).eval()
+        years = [AGE_MIDPOINTS[age_model.config.id2label[index]] for index in range(len(AGE_MIDPOINTS))]
+        return age_processor, age_model, np.searchsorted(AGE_LIMITS, years, side='right')
+    except Exception as error:
+        print(f'[AGE] Age model unavailable, using CLIP - {_short(error)}')
+        return None, None, None
+
+AGE_PROCESSOR, AGE_MODEL, AGE_GROUPS = _load_age()
 
 PAD_COLOR = tuple(int(round(value * 255)) for value in processor.image_processor.image_mean)
 
@@ -127,9 +146,9 @@ def _name(source):
     return 'image' if isinstance(source, Image.Image) else Path(source).name
 
 def _image_features(pictures):
-    inputs = processor(images=[_square(picture) for picture in pictures], return_tensors='pt').to(device)
+    pixels = processor(images=[_square(picture) for picture in pictures], return_tensors='pt')['pixel_values'].to(device, model.dtype)
     with torch.no_grad():
-        return normalize(model.get_image_features(**inputs), dim=-1)
+        return normalize(model.get_image_features(pixel_values=pixels).float(), dim=-1)
 
 def _landmarks(picture):
     if POSE is None:
@@ -156,10 +175,10 @@ def _picture(image_path, head=False):
         print(f'[HEAD] Crop: {"used" if crop is not None else "not found, using full image"}')
     return picture if crop is None else crop
 
-def _predict_scores(image_path, embeddings, head=False):
+def _predict_scores(image_path, embeddings, head=False, offset=0.0):
     features = _image_features([_picture(image_path, head)])
     with torch.no_grad():
-        return (model.logit_scale.exp() * features @ embeddings.T).softmax(dim=-1).cpu().numpy()[0]
+        return (model.logit_scale.exp() * (features @ embeddings.T + offset)).softmax(dim=-1).cpu().numpy()[0]
 
 def _faces_right(image_path):
     picture = _rgb(image_path)
@@ -178,13 +197,11 @@ def _pose_view(image_path):
         return None
     width, height = picture.size
     xy = lambda index: np.array([points[index].x * width, points[index].y * height])
-    span = lambda first, second: float(np.linalg.norm(xy(first) - xy(second)))
-    ratio = span(11, 12) / max(np.linalg.norm((xy(11) + xy(12)) / 2 - xy(0)), 1.0)
-    lower = max(span(23, 24), span(25, 26)) / max(span(11, 12), 1.0)
-    lower_visible = min(points[index].visibility or 0 for index in (23, 24, 25, 26)) > 0.5
-    ear = max(points[7], points[8], key=lambda point: point.visibility or 0)
-    print(f'[POSE] shoulder/head ratio {ratio:.2f}, lower/shoulder ratio {lower:.2f}, nose {(points[0].visibility or 0):.2f}, ears {(points[7].visibility or 0):.2f}/{(points[8].visibility or 0):.2f}')
-    return ratio < SIDE_RATIO, points[0].x > ear.x, (lower > LOWER_RATIO if lower_visible else None)
+    torso = max(float(np.linalg.norm((xy(11) + xy(12) - xy(23) - xy(24)) / 2)), 1.0)
+    turn = float(xy(11)[0] - xy(12)[0]) / torso
+    faces_right = points[0].x > (points[7].x + points[8].x) / 2
+    print(f'[POSE] signed shoulder/torso ratio {turn:.2f} (front > {FRONT_MIN}, back < {BACK_MAX}), faces {"right" if faces_right else "left"}')
+    return (Fview if turn > FRONT_MIN else Bview if turn < BACK_MAX else SIDE), faces_right
 
 def _print_scores(title, image_path, labels, probabilities):
     print(f'[{title}] {_name(image_path)}')
@@ -198,7 +215,7 @@ def _predict(image_path, embeddings, title, labels, head=False):
     return index, float(probabilities[index]) * 100
 
 def classify_image(file_path):
-    probabilities = _predict_scores(file_path, CLASS_EMBEDDINGS)
+    probabilities = _predict_scores(file_path, CLASS_EMBEDDINGS, offset=CLASS_OFFSET)
     _print_scores('class', file_path, CLASS_NAMES, probabilities)
     results = {name: float(probability) for name, probability in zip(CLASS_NAMES, probabilities)}
     sorted_results = sorted(results.items(), key=lambda item: item[1], reverse=True)
@@ -209,23 +226,37 @@ def predict_gender(image_path):
     index, confidence = _predict(image_path, GENDER_EMBEDDINGS, 'gender', GENDER_NAMES, True)
     return GENDER_NAMES[index], confidence
 
+def _is_drawn(image_path):
+    scores = _predict_scores(image_path, CLASS_EMBEDDINGS, offset=CLASS_OFFSET)
+    return CLASS_NAMES[int(scores.argmax())] in (ANIME, CARTOON)
+
 def predict_age(image_path):
-    index, confidence = _predict(image_path, AGE_EMBEDDINGS, 'age', age, True)
-    return age[index], confidence
+    # The age model is trained on real faces, so drawings stay on CLIP only.
+    if AGE_MODEL is None or _is_drawn(image_path):
+        index, confidence = _predict(image_path, AGE_EMBEDDINGS, 'age', age, True)
+        return age[index], confidence
+    face = _picture(image_path, True)
+    pixels = AGE_PROCESSOR(images=[face], return_tensors='pt')['pixel_values'].to(device, AGE_MODEL.dtype)
+    with torch.no_grad():
+        faces = AGE_MODEL(pixel_values=pixels).logits.float().softmax(dim=-1)[0].cpu().numpy()
+    groups = np.bincount(AGE_GROUPS, weights=faces, minlength=len(age))
+    scores = AGE_WEIGHT * np.log(groups + 1e-3) + (1 - AGE_WEIGHT) * np.log(_predict_scores(face, AGE_EMBEDDINGS) + 1e-3)
+    probabilities = np.exp(scores - scores.max())
+    probabilities /= probabilities.sum()
+    _print_scores('age', image_path, age, probabilities)
+    index = int(probabilities.argmax())
+    return age[index], float(probabilities[index]) * 100
 
 def predict_view(image_path):
     probabilities = _predict_scores(image_path, VIEW_GROUP_EMB)
     _print_scores('view', image_path, VIEW_GROUPS, probabilities)
+    index = int(probabilities.argmax())
     pose = _pose_view(image_path)
-    adjusted = probabilities.copy()
-    if pose:
-        adjusted[FRONT_BACK if pose[0] else [SIDE_INDEX]] = 0
-        if pose[2] is not None:
-            adjusted[TOP_INDEX if pose[2] else BOTTOM_INDEX] *= VERTICAL_PENALTY
-    adjusted = adjusted / adjusted.sum()
-    index = int(adjusted.argmax())
+    # Pose geometry decides front/back/side; CLIP only overrides it for a confident top/bottom view.
+    if pose and not (index in (TOP_INDEX, BOTTOM_INDEX) and probabilities[index] >= VERTICAL_MIN):
+        index = VIEW_GROUPS.index(pose[0])
     name = VIEW_GROUPS[index]
     print(f'[GROUP] Final group: {name}')
     if name == SIDE:
         name = RSview if (pose[1] if pose else _faces_right(image_path)) else LSview
-    return name, float(adjusted[index]) * 100
+    return name, float(probabilities[index]) * 100

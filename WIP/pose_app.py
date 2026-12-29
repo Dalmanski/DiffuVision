@@ -30,9 +30,10 @@ from transformers import AutoImageProcessor, AutoModelForSemanticSegmentation
 from WIP.pose_editor import SkeletonEditor, JOINT_NAMES, BONES, PARENT_MAP
 from modules.sd_ideal import SDIdealImageMixin
 from utils.image_loader import flatten_alpha
+from utils import chain_bridge
 
 
-CHECKPOINT_PATH = r"Z:\Models\lazymixRealAmateur_v40Inpainting.safetensors"
+CHECKPOINT_PATH = r"Z:\Models\lazymixRealAmateur_v40Inpainting_fp16.safetensors"
 CONTROLNET_MODEL = "lllyasviel/control_v11p_sd15_openpose"
 OPENPOSE_MODEL = "lllyasviel/ControlNet"
 SEGFORMER_MODEL = "mattmdjaga/segformer_b2_clothes"
@@ -967,6 +968,15 @@ class PoseChangerApp(SDIdealImageMixin):
             self.step_buttons.append(button)
         self.btn_upload, self.btn_edit, self.btn_run = self.step_buttons
 
+        chain_box = ctk.CTkFrame(side, corner_radius=10)
+        chain_box.grid(row=5, column=0, sticky="sew", padx=14, pady=6)
+        chain_box.grid_columnconfigure(0, weight=1)
+        self.chain_var = ctk.BooleanVar(value=bool(self.config.get("chain_to_app", False)))
+        ctk.CTkSwitch(chain_box, text="Send result to DiffuVision", variable=self.chain_var, command=self.toggle_chain, font=bold(13)).grid(row=0, column=0, sticky="w", padx=12, pady=(10, 2))
+        self.chain_hint = ctk.CTkLabel(chain_box, text="", text_color="gray60", anchor="w", justify="left", wraplength=240)
+        self.chain_hint.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self.update_chain_hint()
+
         status_box = ctk.CTkFrame(side, fg_color="transparent")
         status_box.grid(row=6, column=0, sticky="ew", padx=20, pady=(0, 8))
         status_box.grid_columnconfigure(0, weight=1)
@@ -1138,11 +1148,35 @@ class PoseChangerApp(SDIdealImageMixin):
         selected = os.path.basename(self.config_path)
         self.config_name_var.set(selected if selected in files else "default.json")
 
+    def chain_config_path(self):
+        return str(self.config.get("chain_config") or chain_bridge.DEFAULT_CHAIN_CONFIG)
+
+    def update_chain_hint(self):
+        if self.chain_var.get():
+            text = f"After generating, DiffuVision (app.py) inpaints the result with {self.chain_config_path()}."
+        else:
+            text = "Off: the result stays in Pose Changer."
+        self.chain_hint.configure(text=text)
+
+    def toggle_chain(self):
+        try:
+            self.read_config_editor()
+        except Exception:
+            self.update_chain_hint()
+            return
+        self.config["chain_to_app"] = bool(self.chain_var.get())
+        self.config.setdefault("chain_config", chain_bridge.DEFAULT_CHAIN_CONFIG)
+        self.show_config_text()
+        self.update_chain_hint()
+        print(f"[CHAIN] Send to DiffuVision: {'ON' if self.chain_var.get() else 'OFF'}", flush=True)
+
     def on_config_selected(self, name):
         path = os.path.join(CONFIG_DIR, name)
         try:
             self.config = validate_config(read_json(path))
             self.config_path = path
+            self.chain_var.set(bool(self.config.get("chain_to_app", False)))
+            self.update_chain_hint()
             self.show_config_text()
             print(f"[CONFIG] Loaded {path}.", flush=True)
         except Exception as error:
@@ -1299,22 +1333,53 @@ class PoseChangerApp(SDIdealImageMixin):
             f"[GENERATION] Negative embeddings: {embeddings}",
             f"[GENERATION] LoRAs: {loras}",
         )
+        chain_config = None
+        if self.chain_var.get():
+            chain_config = str(chain_bridge.resolve_config(self.chain_config_path()))
+            if not os.path.isfile(chain_config):
+                messagebox.showerror("DiffuVision Config Not Found", f"Turn off 'Send result to DiffuVision' or fix \"chain_config\":\n\n{chain_config}")
+                return
+            print(f"[CHAIN] After generation the result goes to DiffuVision with {chain_config}", flush=True)
         self.generating = True
         self.set_card("result", None, "Generating...")
         self.refresh()
         self.status("Starting generation...")
-        threading.Thread(target=self.generation_worker, args=(config, pose_data), daemon=True).start()
+        threading.Thread(target=self.generation_worker, args=(config, pose_data, chain_config), daemon=True).start()
 
-    def generation_worker(self, config, pose_data):
+    def generation_worker(self, config, pose_data, chain_config=None):
+        result = None
         try:
+            if chain_config:
+                # 4 GB VRAM: make the running DiffuVision park its SD model in RAM before loading ours.
+                self.status("Freeing VRAM in DiffuVision...")
+                if not chain_bridge.offload_app(self.status):
+                    raise RuntimeError("DiffuVision stayed busy, so its VRAM could not be freed.")
             result = self.generate(config, pose_data)
             self.root.after(0, lambda: self.show_result(result))
-            log("", SEP, "GENERATION COMPLETE", "Result kept in memory only.", "No automatic output file was created.", SEP, "")
+            if not chain_config:
+                log("", SEP, "GENERATION COMPLETE", "Result kept in memory only.", "No automatic output file was created.", SEP, "")
         except Exception:
             log_error("GENERATION ERROR")
             self.root.after(0, self.generation_failed)
         finally:
             clear_memory()
+            if chain_config:
+                chain_bridge.trim_memory()
+        if result is None and chain_config:
+            chain_bridge.send({"cmd": "restore"})
+        if result is not None and chain_config:
+            self.send_to_app(result, chain_config)
+
+    def send_to_app(self, result, chain_config):
+        try:
+            path, control_path = chain_bridge.save_result(result, self.source_path, getattr(self, "chain_skeleton", None))
+            mode = chain_bridge.run_in_app(path, chain_config, control_path)
+            log("", SEP, "GENERATION COMPLETE", f"Pose result saved: {path}",
+                "Sent to the open DiffuVision window." if mode == "sent" else "Starting DiffuVision (app.py)... it generates as soon as its model loads.", SEP, "")
+            self.status("Sent to DiffuVision: it is generating now." if mode == "sent" else "Starting DiffuVision to finish the image...")
+        except Exception:
+            log_error("CHAIN ERROR")
+            self.status("Could not send the result to DiffuVision. See the Console tab.")
 
     def generate(self, config, pose_data):
         clear_memory()
@@ -1332,6 +1397,7 @@ class PoseChangerApp(SDIdealImageMixin):
         details = move_details(source_details, source_points, pose_points(pose_data, (width, height)))
         details.update(pose_hands(pose_data, (width, height)))
         skeleton_img = render_pose(pose_data, (width, height), details).convert("RGB")
+        self.chain_skeleton = skeleton_img
         self.root.after(0, lambda image=skeleton_img: self.show_controlnet_pose(image))
         print(f"[2/9] ControlNet pose rendered with {', '.join(sorted(details)) or 'no'} hand/face detail.", flush=True)
         erase_mask, inpaint_mask, blend_mask, repaint_face = build_inpaint_masks(person_mask, pose_data, source_points, config, source_details)

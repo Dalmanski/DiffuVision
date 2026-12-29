@@ -6,7 +6,7 @@ from PIL import Image, ImageEnhance, ImageFilter, ImageTk, ImageOps
 import numpy as np, torch
 import torchvision.transforms.functional as TF
 sys.modules.setdefault('torchvision.transforms.functional_tensor', TF)
-from diffusers import StableDiffusionInpaintPipeline, DPMSolverMultistepScheduler
+from diffusers import StableDiffusionInpaintPipeline, DPMSolverMultistepScheduler, ControlNetModel, StableDiffusionControlNetInpaintPipeline
 import modules.img_classify as img_classify
 from modules.upscale_img import enhance
 from modules.segment_img import SegmentImageMixin
@@ -18,10 +18,11 @@ from widgets.ctk_utils import CanvasCTk, GradientBtn
 from widgets.gif_anim import GifAnimationMixin
 from utils.config_manager import ConfigManager
 from utils.access_gate import open_payload
-from utils.image_loader import load_image, flatten_alpha
+from utils.image_loader import load_image, flatten_alpha, pixel_box
 from utils.model_utils import clear_gpu
 from modules.sd_ideal import SDIdealImageMixin
 from modules.save_output import SaveOutputMixin, SAVE_MODES
+from utils import chain_bridge
 
 BASE_DIR = Path(__file__).resolve().parent
 ConfigManager.load_env(BASE_DIR)
@@ -29,6 +30,7 @@ ConfigCTkTheme()
 MODEL_DIR = BASE_DIR / 'model'
 DEFAULT_JSON = BASE_DIR / 'config/sd/default.json'
 CHILI_BIN = BASE_DIR / 'config/sd/chili.bin'
+CONTROLNET_OPENPOSE = 'lllyasviel/control_v11p_sd15_openpose'
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 MODEL_OPTIONS = {}
 DEFAULT_MODEL = ''
@@ -112,6 +114,17 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.loaded_loras = []
         self.loaded_embeddings = set()
         self.show_orig = False
+        self.mask_only = False
+        self.pipe_lock = threading.Lock()
+        self.chain_jobs = []
+        self.chain_stage = None
+        self.chain_output = None
+        self.chain_control = None
+        self.chain_notice = None
+        self.chain_reload = False
+        self.chain_load_tries = 0
+        self.chain_retry_at = 0
+        self.model_error = None
         self.load_env()
         self.model_var.set(DEFAULT_MODEL)
         self.protocol('WM_DELETE_WINDOW', self.close_app)
@@ -123,6 +136,134 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.load_start_cfg()
         if self.model_var.get():
             threading.Thread(target=self.load_models, args=(self.model_var.get(),), daemon=True).start()
+        self.start_chain_bridge()
+
+    def start_chain_bridge(self):
+        if chain_bridge.serve(self.chain_request):
+            print(f'[CHAIN] Listening for Pose Changer on {chain_bridge.HOST}:{chain_bridge.PORT}')
+        else:
+            print('[CHAIN] Another DiffuVision window already receives Pose Changer results')
+        job = chain_bridge.parse_args(sys.argv[1:])
+        if job:
+            self.chain_jobs.append(job)
+        self.after(500, self.chain_tick)
+
+    def chain_request(self, message):
+        cmd = message.get('cmd')
+        if cmd == 'ping':
+            return {'ok': True}
+        if cmd == 'offload':
+            return self.chain_offload()
+        if cmd == 'restore':
+            self.schedule(self.chain_reload_model)
+            return {'ok': True}
+        if cmd == 'state':
+            return {'ok': True, 'models_ready': self.models_ready, 'model_loading': self.model_loading, 'processing': self.processing,
+                    'chain_stage': self.chain_stage, 'jobs': len(self.chain_jobs), 'notice': self.chain_notice, 'model_error': self.model_error}
+        if cmd == 'run':
+            image, config = message.get('image'), chain_bridge.resolve_config(message.get('config'))
+            if not image or not Path(image).is_file():
+                return {'ok': False, 'error': f'Image not found: {image}'}
+            if not config.is_file():
+                return {'ok': False, 'error': f'Config not found: {config}'}
+            control = message.get('control')
+            if control and not Path(control).is_file():
+                control = None
+            self.schedule(self.chain_jobs.append, (image, str(config), control))
+            return {'ok': True}
+        return {'ok': False, 'error': f'Unknown command: {cmd}'}
+
+    def chain_offload(self):
+        # 4 GB VRAM + 16 GB RAM: Pose Changer needs both, so unload the SD pipe fully (parking it in RAM crashes the pose run).
+        # It is reloaded automatically when the pose result arrives (or on a 'restore' request).
+        if self.processing or self.model_loading or self.chain_stage:
+            return {'ok': False, 'busy': True}
+        with self.pipe_lock:
+            if self.pipe is not None:
+                self.unload_pipe()
+                self.models_ready = False
+                self.chain_reload = True
+                print('[CHAIN] Model unloaded • VRAM and RAM freed for Pose Changer')
+                self.schedule(self.update_gen_state)
+            self.cleanup_gpu()
+        return {'ok': True}
+
+    def chain_reload_model(self, force=False):
+        if not (self.chain_reload or force) or self.model_loading or self.models_ready or self.processing:
+            return
+        name = self.model_var.get()
+        if name not in MODEL_OPTIONS:
+            return
+        self.chain_reload = False
+        self.model_error = None
+        self.model_loading = True
+        self.model_menu.configure(state='disabled')
+        threading.Thread(target=self.load_models, args=(name,), daemon=True).start()
+
+    def chain_tick(self):
+        if self.closing:
+            return
+        try:
+            self.chain_step()
+        except Exception as e:
+            print(f'[CHAIN ERROR] {e}')
+            self.chain_stage = None
+            self.chain_output = None
+        self.after(400, self.chain_tick)
+
+    def chain_notify(self, text):
+        if self.chain_notice != text:
+            self.chain_notice = text
+            print(text)
+
+    def chain_step(self):
+        if self.chain_stage == 'running':
+            if not self.processing:
+                self.chain_stage = None
+            return
+        if self.chain_stage == 'generate':
+            if self.input_is_busy() or self.cropping:
+                return
+            self.chain_stage = 'running'
+            self.generate()
+            if not self.processing:
+                self.chain_stage = None
+                self.chain_output = None
+                self.chain_control = None
+                print('[CHAIN] Generation did not start')
+            return
+        if not self.chain_jobs or self.input_is_busy() or self.manual_mode or self.brush_mode:
+            return
+        if not self.models_ready:
+            if self.model_var.get() not in MODEL_OPTIONS:
+                self.chain_notify('[CHAIN] Select a model to run the Pose Changer result')
+                return
+            if time.time() < self.chain_retry_at:
+                return
+            if self.chain_load_tries >= 3:
+                image_path = self.chain_jobs.pop(0)[0]
+                self.chain_load_tries = 0
+                print(f'[CHAIN ERROR] Model could not load ({self.model_error}) • skipped {Path(image_path).name}. Free some RAM, then pick the model again.')
+                return
+            self.chain_load_tries += 1
+            self.chain_retry_at = time.time() + 5
+            if self.chain_load_tries > 1:
+                print(f'[CHAIN] Model load failed ({self.model_error}) • retry {self.chain_load_tries}/3')
+            self.chain_reload_model(force=True)
+            self.chain_notify('[CHAIN] Loading the inpainting model for the Pose Changer result...')
+            return
+        self.chain_load_tries = 0
+        image_path, config_path, control_path = self.chain_jobs.pop(0)
+        self.chain_notice = None
+        print(f'[CHAIN] Pose Changer result received: {Path(image_path).name}')
+        self.load_config(Path(config_path))
+        self.cfg_menu.set(self.rel_disp(self.cfg_path))
+        self.print_comments()
+        if not self.load_input(image_path):
+            return
+        self.chain_output = Path(image_path).with_name(f'{Path(image_path).stem}_DiffuVision.png')
+        self.chain_control = control_path
+        self.chain_stage = 'generate'
 
     def close_app(self):
         if self.closing:
@@ -190,7 +331,9 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.brush_btn = GradientBtn(self.mask_button_row, text='🖌', command=self.toggle_brush_mode, width=34, height=34, state='disabled')
         self.brush_btn.grid(row=0, column=3, sticky='e', padx=4)
         self.clear_seg_btn = GradientBtn(self.mask_button_row, text='🗑', command=self.clear_segments, width=34, height=34, state='disabled')
-        self.clear_seg_btn.grid(row=0, column=4, sticky='e', padx=(4, 0))
+        self.clear_seg_btn.grid(row=0, column=4, sticky='e', padx=4)
+        self.mask_only_btn = GradientBtn(self.mask_button_row, text='◐', command=self.toggle_mask_only, width=34, height=34)
+        self.mask_only_btn.grid(row=0, column=5, sticky='e', padx=(4, 0))
         self.img_box = ctk.CTkFrame(self.left_frame, corner_radius=0, height=680)
         self.left_frame.grid_rowconfigure(1, minsize=680, weight=0)
         self.img_box.grid(row=1, column=0, columnspan=2, sticky='nsew', padx=2, pady=(0, 8))
@@ -677,14 +820,17 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.cleanup_gpu()
 
     def restore_pipe(self):
-        if self.pipe is None:
-            return
-        print(f'[DEVICE] Model → {DEVICE.upper()}')
-        if DEVICE == 'cuda' and self.dtype == torch.float16:
-            self.pipe.to(DEVICE, dtype=torch.float16)
-        else:
-            self.pipe.to(DEVICE)
-        self.cleanup_gpu()
+        with self.pipe_lock:
+            if self.pipe is None:
+                return
+            if self.pipe.device.type == DEVICE:
+                return
+            print(f'[DEVICE] Model → {DEVICE.upper()}')
+            if DEVICE == 'cuda' and self.dtype == torch.float16:
+                self.pipe.to(DEVICE, dtype=torch.float16)
+            else:
+                self.pipe.to(DEVICE)
+            self.cleanup_gpu()
 
     def model_changed(self, choice):
         if self.processing or self.model_loading:
@@ -754,6 +900,7 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
             self.models_ready = False
             self.model_loading = False
             self.seg_loading = False
+            self.model_error = str(e) or type(e).__name__
             print(f'[MODEL ERROR] {e}')
             self.cleanup_gpu()
             self.schedule(self.model_menu.configure, state='normal')
@@ -812,6 +959,9 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         path = filedialog.askopenfilename(title='Select input image', filetypes=[('Images', '*.png *.jpg *.jpeg *.webp *.bmp *.avif')])
         if not path:
             return
+        self.load_input(path)
+
+    def load_input(self, path):
         try:
             image = self.prep_image(path)
             self.input_path = path
@@ -835,8 +985,10 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
             self.show_output()
             print(f'[IMAGE] Loaded {self.img_name} • {image.width}x{image.height}')
             threading.Thread(target=self.classify_upload, args=(image.copy(),), daemon=True).start()
+            return True
         except Exception as e:
             print(f'[IMAGE ERROR] {e}')
+            return False
 
     def build_prompts(self, config, selected_class, selected_gender, selected_age, selected_view, apply_class_gender):
         positive_prompt = str(config.get('positive_prompt', '')).strip()
@@ -925,7 +1077,8 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         selected_age = self.age.get()
         selected_view = self.view.get()
         apply_class_gender = bool(self.apply_meta.get())
-        full_image_output = bool(self.full_out.get())
+        # Chained Pose Changer results keep their full resolution: only the masked area changes.
+        full_image_output = bool(self.full_out.get()) or self.chain_output is not None
         self.stop_requested.clear()
         esrgan_output = bool(self.esrgan_out.get())
         autosave = bool(self.autosave.get())
@@ -938,6 +1091,41 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         print(f'[GENERATION] Generation {generation_id} start')
         self.after(0, self.update_gen_state)
         threading.Thread(target=self.worker, args=(source, mask, original_image, crop_box, config, selected_class, selected_gender, selected_age, selected_view, apply_class_gender, full_image_output, esrgan_output, autosave, generation_id), daemon=True).start()
+
+    def chain_pose_generate(self, control_path, crop_box, positive_prompt, negative_prompt, init, mask, steps, cfg, strength, generator, w, h, progress, config):
+        # Pose Changer result: plain inpainting would redraw limbs inside the mask in a random pose,
+        # so condition on the same OpenPose skeleton. from_pipe shares the loaded SD weights (only ControlNet is added).
+        with Image.open(control_path) as file:
+            control = file.convert('RGB')
+        control = control.crop(pixel_box(crop_box, control.size)).resize((w, h), Image.LANCZOS)
+        print('[CHAIN] Keeping the new pose • OpenPose ControlNet')
+        try:
+            controlnet = ControlNetModel.from_pretrained(CONTROLNET_OPENPOSE, torch_dtype=self.dtype, local_files_only=True)
+        except Exception:
+            controlnet = ControlNetModel.from_pretrained(CONTROLNET_OPENPOSE, torch_dtype=self.dtype)
+        pipe = None
+        try:
+            pipe = StableDiffusionControlNetInpaintPipeline.from_pipe(self.pipe, controlnet=controlnet)
+            pipe.set_progress_bar_config(disable=True)
+            # SD + ControlNet together overflow 4 GB VRAM into slow shared memory: keep only the active model on the GPU.
+            if DEVICE == 'cuda':
+                pipe.enable_model_cpu_offload()
+            else:
+                pipe.to(DEVICE)
+            with torch.inference_mode():
+                result = pipe(prompt=positive_prompt, negative_prompt=negative_prompt, image=init, mask_image=mask, control_image=control,
+                              controlnet_conditioning_scale=float(config.get('openpose_strength', 1.0)), num_inference_steps=steps,
+                              guidance_scale=cfg, strength=strength, generator=generator, width=w, height=h, callback_on_step_end=progress)
+            return result.images[0].convert('RGB')
+        finally:
+            if pipe is not None:
+                try:
+                    pipe.remove_all_hooks()
+                except Exception:
+                    pass
+            del pipe, controlnet
+            self.cleanup_gpu()
+            self.restore_pipe()
 
     def composite_mask(self, base, generated, mask):
         if generated.size != base.size:
@@ -1015,11 +1203,15 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
 
             print(f'[GENERATION] Generating {w}x{h}...')
             self.pipe.scheduler = DPMSolverMultistepScheduler.from_config(scheduler_config)
-            with torch.inference_mode():
-                result = self.pipe(prompt=positive_prompt, negative_prompt=negative_prompt, image=init, mask_image=mask, num_inference_steps=steps, guidance_scale=cfg, strength=strength, generator=generator, width=w, height=h, callback_on_step_end=progress, guidance_rescale=cfg_rescale)
+            control_path = self.chain_control
+            if control_path:
+                generated = self.chain_pose_generate(control_path, crop_box, positive_prompt, negative_prompt, init, mask, steps, cfg, strength, generator, w, h, progress, config)
+            else:
+                with torch.inference_mode():
+                    result = self.pipe(prompt=positive_prompt, negative_prompt=negative_prompt, image=init, mask_image=mask, num_inference_steps=steps, guidance_scale=cfg, strength=strength, generator=generator, width=w, height=h, callback_on_step_end=progress, guidance_rescale=cfg_rescale)
+                generated = result.images[0].convert('RGB')
+                del result
             self.check_stop()
-            generated = result.images[0].convert('RGB')
-            del result
             generated = self.composite_mask(init, generated, mask)
             if esrgan_output:
                 generated = enhance(generated, output=True, logger=self.console.log)
@@ -1029,6 +1221,7 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
             else:
                 final_image = self.resize_output(generated)
             elapsed = time.time() - self.start_time
+            chain_output, self.chain_output = self.chain_output, None
 
             def finish_generation():
                 self.output_image = final_image
@@ -1036,7 +1229,13 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
                 self.show_output()
                 self.save_btn.configure(state='normal')
                 self.save_mode_menu.configure(state='normal')
-                if autosave:
+                if chain_output is not None:
+                    try:
+                        final_image.convert('RGB').save(chain_output)
+                        print(f'[CHAIN] Saved {chain_output}')
+                    except Exception as e:
+                        print(f'[CHAIN ERROR] Save failed: {e}')
+                elif autosave:
                     self.save()
 
             self.after(0, finish_generation)
@@ -1047,6 +1246,8 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
             print(f'[GENERATION ERROR] Generation {generation_id}: {e}')
             self.schedule(print, f'Generation Error: {e}')
         finally:
+            self.chain_output = None
+            self.chain_control = None
             self.processing = False
             self.stop_requested.clear()
             self.seg_loading = False
@@ -1088,10 +1289,13 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         self.input_box = (x, y, fitted.width, fitted.height)
         if self.mask_image is not None:
             display_mask = self.view_mask(image, fitted.size)
-            overlay = Image.new('RGBA', fitted.size, (0, 0, 0, 0))
-            red = Image.new('RGBA', fitted.size, (255, 0, 0, 90))
-            overlay = Image.composite(red, overlay, display_mask)
-            fitted = Image.alpha_composite(fitted.convert('RGBA'), overlay).convert('RGB')
+            if self.mask_only:
+                fitted = Image.composite(Image.new('RGB', fitted.size, (255, 255, 255)), Image.new('RGB', fitted.size, (0, 0, 0)), display_mask)
+            else:
+                overlay = Image.new('RGBA', fitted.size, (0, 0, 0, 0))
+                red = Image.new('RGBA', fitted.size, (255, 0, 0, 90))
+                overlay = Image.composite(red, overlay, display_mask)
+                fitted = Image.alpha_composite(fitted.convert('RGBA'), overlay).convert('RGB')
         if self.input_is_busy():
             fitted = ImageEnhance.Brightness(fitted).enhance(0.45)
         self.input_pic = ImageTk.PhotoImage(fitted)
@@ -1126,6 +1330,12 @@ class App(GifAnimationMixin, SegmentImageMixin, CropImageMixin, SDIdealImageMixi
         fitted, x, y = self.fit_to_canvas(self.out_canvas, image)
         self.output_pic = ImageTk.PhotoImage(fitted)
         self.out_canvas.create_image(x, y, anchor='nw', image=self.output_pic)
+
+    def toggle_mask_only(self):
+        self.mask_only = not self.mask_only
+        active = ctk.ThemeManager.theme['CTkButton']
+        self.mask_only_btn.configure(fg_color='#3c8dbc' if self.mask_only else active['fg_color'], hover_color='#3279a3' if self.mask_only else active['hover_color'])
+        self.show_input()
 
     def switch_output_image(self):
         if self.output_image is None and self.original_image is None and self.sd_input_image is None:

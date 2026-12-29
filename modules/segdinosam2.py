@@ -5,6 +5,7 @@ import re
 from functools import reduce
 from io import BytesIO
 from dataclasses import dataclass
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -26,6 +27,7 @@ from sam2.sam2_image_predictor import SAM2ImagePredictor
 
 DINO_MODEL_ID = "IDEA-Research/grounding-dino-tiny"
 REMBG_MODEL_ID = "u2net"
+REMBG_ANIME_MODEL_ID = "isnet-anime"
 SEGFORMER_MODEL_ID = "mattmdjaga/segformer_b2_clothes"
 FASHN_MODEL_ID = "fashn-ai/fashn-human-parser"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -54,7 +56,15 @@ COLOR_NAMES = ["RED", "GREEN", "BLUE", "YELLOW", "MAGENTA", "CYAN", "PURPLE", "O
 SEGMENT_COLORS = np.array([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (255, 0, 255), (0, 255, 255), (128, 0, 128), (255, 128, 0), (0, 128, 255), (128, 255, 0)], dtype=np.uint8)
 SEGFORMER_CLASS_IDS = {"background": [0], "hat": [1], "hair": [2], "sunglasses": [3], "upper-clothes": [4], "skirt": [5], "pants": [6], "dress": [7], "belt": [8], "left-shoe": [9], "right-shoe": [10], "face": [11], "left-leg": [12], "right-leg": [13], "left-arm": [14], "right-arm": [15], "bag": [16], "scarf": [17]}
 FASHN_CLASS_IDS = {"background": [0], "face": [1], "hair": [2], "top": [3], "dress": [4], "skirt": [5], "pants": [6], "belt": [7], "bag": [8], "hat": [9], "scarf": [10], "glasses": [11], "arms": [12], "hands": [13], "legs": [14], "feet": [15], "torso": [16], "jewelry": [17]}
-AVAILABLE_MODELS = {"dino", "rembg", "segformer_b2", "fashn"}
+AVAILABLE_MODELS = {"dino", "rembg", "segformer_b2", "fashn", "auto"}
+# "@auto: clothes" = FASHN clothes, minus the face SegFormer is sure about, plus the person cut-out when FASHN misses too much
+AUTO_CLOTHES = ["top", "dress", "skirt", "pants", "belt", "torso"]
+AUTO_NOT_CLOTHES = ["face", "hair", "arms", "hands", "legs", "feet", "bag"]
+AUTO_FACE_SURE = 0.80
+AUTO_FACE_MAYBE = 0.50
+AUTO_MIN_COVERAGE = 0.75
+AUTO_ANIME_KEEPS_CLOTHES = 0.90
+AUTO_ANIME_KEEPS_PERSON = 0.85
 
 @dataclass
 class PromptInstruction:
@@ -111,7 +121,8 @@ def _intersection_area(a, b):
     return _box_area((max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])))
 
 class RembgSegmenter:
-    def __init__(self):
+    def __init__(self, model_id=REMBG_MODEL_ID):
+        self.model_id = model_id
         self.session = None
 
     def load(self):
@@ -119,7 +130,7 @@ class RembgSegmenter:
             return
         print()
         print("[REMBG] Loading Rembg...")
-        self.session = new_session(REMBG_MODEL_ID, providers=REMBG_PROVIDERS)
+        self.session = new_session(self.model_id, providers=REMBG_PROVIDERS)
         print("[REMBG] Rembg loaded.")
 
     def unload(self):
@@ -156,6 +167,11 @@ class RembgSegmenter:
         if REMBG_ERODE > 0:
             mask = thicken_mask(mask, -REMBG_ERODE)
         return mask.astype(bool)
+
+    def cut_out(self, image):
+        self.load()
+        output = remove(image.convert("RGB"), session=self.session, only_mask=True)
+        return np.asarray(output.convert("L"), dtype=np.uint8) > 127
 
     def segment_background(self, image):
         return (~self.segment_foreground(image)).astype(bool)
@@ -420,6 +436,19 @@ class SemanticParser(HFModel):
         self.release_step_memory()
         return masks, labels
 
+    def parse(self, image):
+        self.require_loaded()
+        inputs, outputs = self.run(lambda: self.processor(images=image, return_tensors="pt"))
+        logits = F.interpolate(outputs.logits.float(), size=(image.height, image.width), mode="bilinear", align_corners=False)
+        face = logits.softmax(dim=1)[0, self.class_ids["face"][0]].cpu().numpy()
+        prediction = logits.argmax(dim=1)[0].cpu().numpy()
+        del inputs, outputs, logits
+        self.release_step_memory()
+        return prediction, face
+
+    def select(self, prediction, categories):
+        return np.isin(prediction, [index for category in categories for index in self.class_ids[category]])
+
 class SegformerB2Clothes(SemanticParser):
     title = "SegFormer B2 Clothes"
     short_name = "SegFormer"
@@ -431,6 +460,12 @@ class FashnHumanParser(SemanticParser):
     short_name = "FASHN"
     model_id = FASHN_MODEL_ID
     class_ids = FASHN_CLASS_IDS
+
+def close_holes(mask, size):
+    size = max(3, int(size) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    padded = np.pad(np.asarray(mask).astype(np.uint8), size)
+    return cv2.morphologyEx(padded, cv2.MORPH_CLOSE, kernel)[size:-size, size:-size] > 0
 
 class SAM2:
     def __init__(self, repo_dir=SAM2_REPO_DIR, device=DEVICE):
@@ -495,6 +530,7 @@ class SegDinoSAM2:
         self.dino = GroundingDINO()
         self.sam2 = SAM2()
         self.rembg = RembgSegmenter()
+        self.rembg_anime = RembgSegmenter(REMBG_ANIME_MODEL_ID)
         self.segformer_b2 = SegformerB2Clothes()
         self.fashn = FashnHumanParser()
 
@@ -560,6 +596,49 @@ class SegDinoSAM2:
             return self.rembg.segment_background(image), "background"
         raise ValueError(f"@rembg: only 'person' and 'background' are supported, received '{category}'.")
 
+    def auto_segment(self, image, category):
+        if str(category).strip().lower() != "clothes":
+            raise ValueError(f"@auto: only 'clothes' is supported, received '{category}'.")
+        parsed = []
+        for parser in (self.fashn, self.segformer_b2):
+            parser.load()
+            try:
+                parsed.append(parser.parse(image))
+            finally:
+                parser.unload()
+        (fashn, _), (segformer, face) = parsed
+        clothes = self.fashn.select(fashn, AUTO_CLOTHES)
+        scale = (image.width * image.height) ** 0.5 / 512
+        face_area = close_holes((face > AUTO_FACE_MAYBE) | self.fashn.select(fashn, ["face"]), 25 * scale)
+        hair_area = close_holes(self.fashn.select(fashn, ["hair"]) | self.segformer_b2.select(segformer, ["hair"]), 9 * scale)
+        not_clothes = self.fashn.select(fashn, AUTO_NOT_CLOTHES) | self.segformer_b2.select(segformer, ["face", "hair"]) | face_area | hair_area
+        person = self.auto_person(image, clothes)
+        body = person & ~not_clothes
+        coverage = np.count_nonzero(clothes & body) / max(np.count_nonzero(body), 1)
+        if np.any(body) and coverage < AUTO_MIN_COVERAGE:
+            print(f"[AUTO] Clothes cover {coverage:.0%} of the outfit, adding the person cut-out.")
+            clothes = clothes | body
+        else:
+            print(f"[AUTO] Clothes cover {coverage:.0%} of the outfit.")
+        return clothes & ~close_holes(face > AUTO_FACE_SURE, 25 * scale)
+
+    def auto_person(self, image, clothes):
+        try:
+            person = self.rembg.cut_out(image)
+        finally:
+            self.rembg.unload()
+        try:
+            drawn = self.rembg_anime.cut_out(image)
+        except Exception as e:
+            print(f"[AUTO] Anime cut-out skipped: {e}")
+            return person
+        finally:
+            self.rembg_anime.unload()
+        # the anime model can return nothing on photos, so it must agree with the other masks first
+        keeps_clothes = np.count_nonzero(drawn & clothes) >= AUTO_ANIME_KEEPS_CLOTHES * np.count_nonzero(clothes)
+        keeps_person = np.count_nonzero(drawn & person) >= AUTO_ANIME_KEEPS_PERSON * np.count_nonzero(person)
+        return drawn if keeps_clothes and keeps_person else person
+
     def segment(self, image, positive_prompt, negative_prompt, thickness=0):
         if not isinstance(image, Image.Image):
             raise TypeError("image must be a PIL Image.")
@@ -587,6 +666,12 @@ class SegDinoSAM2:
         if self.dino.model is not None:
             self.unload_dino()
         targets = ((positive_groups, positive_masks, pos_mask_labels), (negative_groups, negative_masks, neg_mask_labels))
+        for groups, masks, labels in targets:
+            for category in groups["auto"]:
+                mask = self.auto_segment(image, category)
+                if np.any(mask):
+                    masks.append(mask)
+                    labels.append(category)
         for groups, masks, labels in targets:
             if groups["rembg"]:
                 self.rembg.load()

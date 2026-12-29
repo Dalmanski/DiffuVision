@@ -1,7 +1,7 @@
 {
-    "positive_prompt": "wearing professional outfit",
+    "positive_prompt": "wearing a navy blue business suit, navy blue blazer, navy blue long trousers, white shirt, high quality, detailed",
     "negative_prompt": "easynegative, negative_hand",
-    "seg_pos_prompt": "pants, @fashn: [top, belt, skirt, dress, torso]",
+    "seg_pos_prompt": "@auto: clothes",
     "seg_neg_prompt": "",
     "steps": 35,
     "cfg": 6,

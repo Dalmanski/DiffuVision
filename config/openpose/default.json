@@ -1,5 +1,5 @@
 {
-    "checkpoint_path": "Z:\\Models\\lazymixRealAmateur_v40Inpainting.safetensors",
+    "checkpoint_path": "Z:\\Models\\lazymixRealAmateur_v40Inpainting_fp16.safetensors",
     "negative_embeddings": [],
     "loras": [],
     "body_steps": 30,
